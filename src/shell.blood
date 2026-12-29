@@ -214,6 +214,7 @@ ZSH_AUTOSUGGEST_STRATEGY=(history completion)
 ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=20
 for _selene_as in \
   "${XDG_DATA_HOME:-$HOME/.local/share}/selene/shell/zsh/zsh-autosuggestions.zsh" \
+  "/usr/share/selene/shell/zsh/zsh-autosuggestions.zsh" \
 "#)
         if repo_plugin_path.len() > 0u64 {
             out.push("  \"")
@@ -351,6 +352,8 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
 priv fn find_bundled_autosuggestions(data_dir: str) -> str needs { std.sys.Fs } {
     let installed: str = std.path.join(data_dir, "selene/shell/zsh/zsh-autosuggestions.zsh")
     if path_exists(installed) { return installed }
+    let system_share: str = "/usr/share/selene/shell/zsh/zsh-autosuggestions.zsh"
+    if path_exists(system_share) { return system_share }
     let local_share: str = "share/shell/zsh-autosuggestions.zsh"
     if path_exists(local_share) { return local_share }
     ""

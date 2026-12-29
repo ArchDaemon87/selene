@@ -10,3 +10,4 @@ Categories=System;TerminalEmulator;
 Keywords=terminal;shell;prompt;command;blood;omarchy;
 StartupNotify=true
 StartupWMClass=selene
+X-Omarchy-Dock-Click=new

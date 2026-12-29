@@ -1,0 +1,224 @@
+name: Release Arch Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0-beta)"
+        required: true
+        default: "v0.1.0-beta"
+
+permissions:
+  contents: write
+
+jobs:
+  release-arch-pkg:
+    name: Build & publish Arch Linux package
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build & packaging toolchain
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git clang lld pkgconf curl unzip tar gzip zstd patchelf ca-certificates github-cli \
+            wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+      - name: Install pinned Blood compiler (v0.0.26)
+        run: |
+          mkdir -p /opt/blood
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C /opt/blood
+          rm -f /tmp/blood.tar.gz
+          blood_bin="$(find /opt/blood -maxdepth 3 -name blood -type f | head -n 1)"
+          ln -sf "$blood_bin" /usr/local/bin/blood
+          blood --version
+
+      - name: Install pinned wgpu-native (v29.0.1.1)
+        run: |
+          mkdir -p /tmp/wgpu /usr/local/include/webgpu /usr/local/lib
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  /tmp/wgpu.zip" | sha256sum -c -
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu
+          install -m 644 "$(find /tmp/wgpu -name webgpu.h -type f | head -n 1)" /usr/local/include/webgpu/webgpu.h
+          install -m 644 "$(find /tmp/wgpu -name wgpu.h -type f | head -n 1)" /usr/local/include/webgpu/wgpu.h
+          install -m 755 "$(find /tmp/wgpu -name libwgpu_native.so -type f | head -n 1)" /usr/local/lib/libwgpu_native.so
+          echo "/usr/local/lib" > /etc/ld.so.conf.d/usr-local.conf
+          ldconfig
+          rm -rf /tmp/wgpu /tmp/wgpu.zip
+
+      - name: Set up non-root builder user and UTF-8 locale
+        run: |
+          useradd -m builder
+          chown -R builder .
+          sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+
+      - name: Fetch Blood packages, verify tests, and build native binary
+        run: su builder -c 'LANG=en_US.UTF-8 blood pkg fetch && LANG=en_US.UTF-8 bin/test'
+
+      - name: Build Arch Linux package (.pkg.tar.zst) with makepkg
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Arch pkgver cannot contain hyphens: v0.1.0-beta -> 0.1.0beta (sorts < 0.1.0 in vercmp)
+          PKGVER="${RELEASE_TAG#v}"
+          PKGVER="${PKGVER//-/}"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "PKGVER=${PKGVER}" >> "$GITHUB_ENV"
+
+          mkdir -p /tmp/arch-pkg/src-stage
+          cp -a build/selene share LICENSE /tmp/arch-pkg/src-stage/
+          cp -a /usr/local/lib/libwgpu_native.so /tmp/arch-pkg/src-stage/
+
+          cat > /tmp/arch-pkg/selene.install <<'EOF'
+          post_install() {
+            echo ""
+            echo "==> Selene is installed!"
+            echo "  - Launch from Omarchy app launcher (Super + Space -> Selene) or run: selene"
+            echo "  - Open Command Palette (Customization / Actions) : Ctrl+Shift+P (Tab switches tabs)"
+            echo "  - Start in pure Vanilla Mode                     : selene --vanilla"
+            echo "  - Optional Nerd Fonts for extra font choices     : ttf-victor-mono-nerd, ttf-firacode-nerd, ttf-cascadia-code-nerd, ttf-hack-nerd, ttf-iosevka-nerd"
+            echo ""
+          }
+
+          post_upgrade() {
+            echo ""
+            echo "==> Selene upgraded! Open a new Selene window to use the updated binary."
+            echo "  - If you previously installed a local copy in ~/.local/bin/selene or ~/.local/share/applications/selene.desktop, remove it so the system package is not shadowed."
+            echo ""
+          }
+          EOF
+
+          cat > /tmp/arch-pkg/PKGBUILD <<EOF
+          # Maintainer: Vince <ArchDaemon87@users.noreply.github.com>
+          pkgname=selene
+          pkgver=${PKGVER}
+          pkgrel=1
+          pkgdesc="GPU-accelerated Wayland/Vulkan terminal emulator for Omarchy (written in Blood)"
+          arch=('x86_64')
+          url="https://github.com/ArchDaemon87/selene"
+          license=('MIT')
+          depends=(
+            'glibc'
+            'gcc-libs'
+            'wayland'
+            'libxkbcommon'
+            'libxcb'
+            'harfbuzz'
+            'fontconfig'
+            'freetype2'
+            'vulkan-icd-loader'
+            'hicolor-icon-theme'
+          )
+          optdepends=(
+            'ttf-jetbrains-mono-nerd: JetBrainsMono Nerd Font (Omarchy system default)'
+            'ttf-victor-mono-nerd: VictorMono Nerd Font (cursive italics default)'
+            'ttf-firacode-nerd: FiraCode Nerd Font'
+            'ttf-cascadia-code-nerd: CaskaydiaCove Nerd Font'
+            'ttf-hack-nerd: Hack Nerd Font'
+            'ttf-iosevka-nerd: IosevkaTerm Nerd Font'
+            'vulkan-radeon: Vulkan driver for AMD GPUs'
+            'vulkan-intel: Vulkan driver for Intel GPUs'
+            'nvidia-utils: Vulkan driver for NVIDIA GPUs'
+          )
+          install=selene.install
+          options=('!debug' '!strip')
+
+          package() {
+            local stage="/tmp/arch-pkg/src-stage"
+
+            install -Dm755 "\$stage/selene" "\$pkgdir/usr/bin/selene"
+            install -Dm755 "\$stage/libwgpu_native.so" "\$pkgdir/usr/lib/selene/libwgpu_native.so"
+            patchelf --set-rpath '\$ORIGIN/../lib/selene' "\$pkgdir/usr/bin/selene"
+
+            install -Dm644 "\$stage/share/selene.desktop" "\$pkgdir/usr/share/applications/selene.desktop"
+            install -Dm644 "\$stage/share/selene.svg" "\$pkgdir/usr/share/icons/hicolor/scalable/apps/selene.svg"
+            install -Dm644 "\$stage/share/shell/zsh-autosuggestions.zsh" "\$pkgdir/usr/share/selene/shell/zsh/zsh-autosuggestions.zsh"
+            install -Dm644 "\$stage/LICENSE" "\$pkgdir/usr/share/licenses/selene/LICENSE"
+          }
+          EOF
+
+          chown -R builder:builder /tmp/arch-pkg
+          su builder -c 'cd /tmp/arch-pkg && LANG=en_US.UTF-8 PACKAGER="Vince <ArchDaemon87@users.noreply.github.com>" makepkg --nodeps --clean'
+
+          PKG_FILE="$(ls /tmp/arch-pkg/selene-*.pkg.tar.zst)"
+          echo "Built package: ${PKG_FILE}"
+          tar --zstd -tf "${PKG_FILE}"
+
+          # Verify RUNPATH points privately to $ORIGIN/../lib/selene (no /usr/local/lib leak)
+          mkdir -p /tmp/verify-pkg
+          tar --zstd -xf "${PKG_FILE}" -C /tmp/verify-pkg usr/bin/selene usr/lib/selene/libwgpu_native.so
+          readelf -d /tmp/verify-pkg/usr/bin/selene | grep -E "NEEDED|RPATH|RUNPATH"
+          readelf -d /tmp/verify-pkg/usr/bin/selene | grep -F '$ORIGIN/../lib/selene'
+          ldd /tmp/verify-pkg/usr/bin/selene | grep -F '/tmp/verify-pkg/usr/lib/selene/libwgpu_native.so'
+          /tmp/verify-pkg/usr/bin/selene --version
+
+          mkdir -p /tmp/release-out
+          cp "${PKG_FILE}" /tmp/release-out/
+          (cd /tmp/release-out && sha256sum "$(basename "${PKG_FILE}")" > SHA256SUMS.txt)
+          cat /tmp/release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release with Arch Linux package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG_FILE="$(ls /tmp/release-out/selene-*.pkg.tar.zst)"
+          PKG_NAME="$(basename "${PKG_FILE}")"
+          IS_PRE=""
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            IS_PRE="--prerelease"
+          fi
+
+          cat > /tmp/release-out/NOTES.md <<EOF
+          ## Selene ${RELEASE_TAG} (Arch Linux / Omarchy)
+
+          ### Quick Install (Arch Linux & Omarchy)
+
+          \`\`\`sh
+          curl -fLO "https://github.com/ArchDaemon87/selene/releases/download/${RELEASE_TAG}/${PKG_NAME}"
+          sudo pacman -U "./${PKG_NAME}"
+          \`\`\`
+
+          Installing the package automatically sets up everything needed out of the box (no Blood compiler or manual \`wgpu-native\` setup required):
+          - \`/usr/bin/selene\` (native Blood binary linked privately to bundled \`/usr/lib/selene/libwgpu_native.so\`)
+          - Omarchy desktop entry (\`/usr/share/applications/selene.desktop\` with \`X-Omarchy-Dock-Click=new\`) and SVG icon (\`/usr/share/icons/hicolor/scalable/apps/selene.svg\`)
+          - Core Wayland/Vulkan runtime dependencies (\`wayland\`, \`libxkbcommon\`, \`libxcb\`, \`harfbuzz\`, \`fontconfig\`, \`freetype2\`, \`vulkan-icd-loader\`, \`hicolor-icon-theme\`)
+
+          ### Highlights
+          - **Tabbed Command Palette (\`Ctrl+Shift+P\`, \`Tab\` switches tabs):** Split into **Customization** and **Actions** with fuzzy search and **Save Current Settings as Default** (\`~/.config/selene/config.toml\`).
+          - **One-Click Vanilla Mode (\`--vanilla\` or Command Palette):** Instantly strip custom themes, prompts, autosuggestions, and dimming for a completely raw terminal.
+          - **Built-in Color Palettes:** Live Omarchy theme sync (\`~/.local/state/omarchy/current/theme/colors.toml\`) plus \`selene-nocturne\`, \`catppuccin-mocha\`, \`tokyo-night\`, \`dracula\`, \`gruvbox-dark\`, \`nord\`, \`rose-pine\`, and \`vanilla\`.
+          - **Live-Switchable Fonts + 96-DPI Omarchy Scaling:** Switch live between your Omarchy system font (\`omarchy\`) and 6 popular Nerd Fonts.
+          - **5 Built-in Prompt Styles (Bash & Zsh, zero plugins required):** \`darkblood\`, \`minimal\`, \`powerline\`, \`robbyrussell\`, and \`vanilla\`.
+          - **Native Inline Autosuggestions & Fuzzy History Picker (\`Ctrl+R\`):** Pure-Blood ghost text (works in Bash without Zsh) and fuzzy history overlay.
+          - **Split Panes, Auto-Hiding Tabs & OSC 133 Prompt Jump:** Binary splits (\`Ctrl+Shift+D\` / \`E\`), pane zoom (\`Ctrl+Shift+Z\`), \`Alt+Arrows\` focus, and \`Ctrl+Shift+Up/Down\` prompt jumping.
+
+          ### SHA-256 Checksum
+          \`\`\`
+          $(cat /tmp/release-out/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${PKG_FILE}" /tmp/release-out/SHA256SUMS.txt --clobber -R "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" --notes-file /tmp/release-out/NOTES.md -R "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${RELEASE_TAG}" "${PKG_FILE}" /tmp/release-out/SHA256SUMS.txt \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "Selene ${RELEASE_TAG}" \
+              --notes-file /tmp/release-out/NOTES.md \
+              ${IS_PRE}
+          fi

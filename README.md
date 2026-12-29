@@ -4,11 +4,20 @@
   <img src="assets/selene-mascot.jpg" alt="Selene Mascot" width="320" />
 </p>
 
-**A GPU-accelerated Wayland/Vulkan terminal emulator written in [Blood](https://blood-lang.org/), built natively for [Omarchy](https://omarchy.org/).**
+<p align="center">
+  <strong>A GPU-accelerated Wayland/Vulkan terminal emulator written in <a href="https://blood-lang.org/">Blood</a>, built natively for <a href="https://omarchy.org/">Omarchy</a>.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/language-Blood%200.0.26-db5472?style=flat-square" alt="Written in Blood 0.0.26" />
+  <img src="https://img.shields.io/badge/platform-Omarchy%20%2F%20Arch%20Linux-1e1e2e?style=flat-square" alt="Omarchy / Arch Linux" />
+  <img src="https://img.shields.io/badge/renderer-Wayland%20%2B%20Vulkan-65f5d4?style=flat-square" alt="Wayland + Vulkan" />
+  <img src="https://img.shields.io/badge/license-MIT-4ade80?style=flat-square" alt="MIT License" />
+</p>
 
 > **Beta (`v0.1.0-beta`):** Selene is an early beta built on the experimental Blood `0.0.26` toolchain and `wgpu-native` v29. Expect rough edges and breaking changes as both Selene and Blood evolve.
 
-Every theme, prompt style, and productivity feature is built directly into Selene in pure Blood (zero shell plugins or external tools required) and can be toggled live via the **Command Palette (`Ctrl+Shift+P`)** — including a one-click **Vanilla Mode** and **Save Current Settings as Default**.
+Every theme, font choice, prompt style, and productivity feature is built directly into Selene in pure Blood (zero shell plugins or external tools required) and can be toggled live via the **Command Palette (`Ctrl+Shift+P`)** — including a one-click **Vanilla Mode** and **Save Current Settings as Default**.
 
 ## Highlights
 
@@ -19,7 +28,23 @@ Every theme, prompt style, and productivity feature is built directly into Selen
 - **Native Inline Autosuggestions:** Fish/`zsh-autosuggestions`-style ghost text built directly into Selene in pure Blood; works in Bash, Zsh, or any shell, seeds from `~/.bash_history`, `~/.zsh_history`, and `~/.local/share/selene/history`, and auto-suppresses in `nvim`/`btop`, password prompts, and while commands run.
 - **Fuzzy History Picker (`Ctrl+R`):** Built-in Atuin/`fzf`-style history overlay (`Enter` to run, `Tab` to insert without running).
 - **Split Panes & Auto-Hiding Tabs:** Horizontal/vertical binary splits per tab (`Ctrl+Shift+D` / `E`), `Alt+Arrows` focus navigation, `Ctrl+Shift+Z` pane zoom, subtle unfocused pane dimming, and an auto-hiding Omarchy tab bar.
-- **Live-Switchable Fonts + 96-DPI Omarchy Scaling:** Switch live between your **Omarchy System Font** (`omarchy`, resolved via `omarchy-font-current`) and 6 preinstalled Nerd Fonts (`VictorMono Nerd Font`, `JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, `Hack Nerd Font`, `IosevkaTerm Nerd Font`), scaled 1-to-1 with Omarchy's `~/.config/omarchy/shell.toml` `[font] base-size`.
+- **Live-Switchable Fonts + 96-DPI Omarchy Scaling:** Switch live between your **Omarchy System Font** (`omarchy`, resolved via `omarchy-font-current`) and 6 popular Nerd Fonts (`VictorMono Nerd Font`, `JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, `Hack Nerd Font`, `IosevkaTerm Nerd Font`), scaled 1-to-1 with Omarchy's `~/.config/omarchy/shell.toml` `[font] base-size`.
+
+## Install on Arch Linux / Omarchy (Recommended)
+
+Pre-built Arch Linux Pacman packages (`.pkg.tar.zst`) are automatically built and tested on Arch Linux for every release on the **[GitHub Releases](https://github.com/ArchDaemon87/selene/releases)** page — no Blood compiler or manual `wgpu-native` setup required:
+
+```sh
+curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.0-beta/selene-0.1.0beta-1-x86_64.pkg.tar.zst
+sudo pacman -U ./selene-0.1.0beta-1-x86_64.pkg.tar.zst
+```
+
+Installing the package automatically sets up:
+- **Native binary & bundled WebGPU runtime:** `/usr/bin/selene` linked privately to `/usr/lib/selene/libwgpu_native.so` (zero `LD_LIBRARY_PATH` leakage into child shells)
+- **Omarchy desktop integration:** App launcher entry (`/usr/share/applications/selene.desktop` with `X-Omarchy-Dock-Click=new`), SVG icon (`/usr/share/icons/hicolor/scalable/apps/selene.svg`), and MIT license
+- **Core Wayland/Vulkan dependencies:** `wayland`, `libxkbcommon`, `libxcb`, `harfbuzz`, `fontconfig`, `freetype2`, `vulkan-icd-loader`, and `hicolor-icon-theme`
+
+*(If you previously installed Selene manually into `~/.local/bin/selene` or `~/.local/share/applications/selene.desktop`, remove those local copies so the system package is not shadowed.)*
 
 ## Shortcuts
 
@@ -41,7 +66,7 @@ Every theme, prompt style, and productivity feature is built directly into Selen
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
 | `Ctrl+Shift+F` | Find in scrollback |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom font in / out / reset |
-| `Ctrl+Shift+R` | Force reload Omarchy theme |
+| `Ctrl+Shift+R` | Force reload Omarchy theme & font |
 | `Ctrl+Shift+B` | Cycle tab bar mode (`auto` / `always` / `never`) |
 
 ## Configuration (`~/.config/selene/config.toml`)
@@ -67,19 +92,20 @@ autosuggestions = true
 opacity = 1.0
 ```
 
-## Prerequisites
+## Build from Source
+
+### Prerequisites
 
 - **Blood `0.0.26`** (`blood toolchain install 0.0.26`)
 - **`wgpu-native` v29** (`libwgpu_native.so` + `webgpu/webgpu.h` in `/usr/local`)
-- Linux Wayland + Vulkan (`wayland-client`, `xkbcommon`, `harfbuzz`, `fontconfig`, `freetype2`)
-- Optional: Nerd Fonts (`VictorMono Nerd Font`, `JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, `Hack Nerd Font`, `IosevkaTerm Nerd Font`)
+- Linux Wayland + Vulkan (`wayland`, `libxkbcommon`, `libxcb`, `harfbuzz`, `fontconfig`, `freetype2`, `vulkan-icd-loader`)
+- Optional: Nerd Fonts (`ttf-jetbrains-mono-nerd`, `ttf-victor-mono-nerd`, `ttf-firacode-nerd`, `ttf-cascadia-code-nerd`, `ttf-hack-nerd`, `ttf-iosevka-nerd`)
 
-## Building, Testing & Installing
+### Build & Test
 
 ```sh
-./bin/test
-./bin/build
-./bin/install           # Installs ~/.local/bin/selene + Omarchy launcher entry
+bin/build               # Compiles native release binary -> build/selene
+bin/test                # Runs blood check, blood test, bin/build, and --version check
 ./build/selene          # Launch Selene
 ./build/selene --vanilla
 ```

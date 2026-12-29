@@ -1,5 +1,10 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
 blood check
 blood test "$@"
+"$root/bin/build"
+"$root/build/selene" --version

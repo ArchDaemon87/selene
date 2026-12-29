@@ -1,6 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-mkdir -p build
-blood build --release selene.main -o build/selene
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+mkdir -p "$root/build"
+blood build --release selene.main -o "$root/build/selene"
 echo "Built build/selene"
