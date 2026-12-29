@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Selene
+GenericName=Terminal Emulator
+Comment=GPU-accelerated terminal emulator written in Blood for Omarchy
+Exec=selene
+Icon=selene
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;prompt;command;blood;omarchy;
+StartupNotify=true
+StartupWMClass=selene

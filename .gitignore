@@ -1,0 +1,12 @@
+/build/
+.blood/
+/selene
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.log
+.DS_Store

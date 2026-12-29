@@ -1,0 +1,261 @@
+/// Pure arena-backed binary split-pane layout tree for Selene tabs (`namespace selene`).
+namespace selene
+
+pub const SPLIT_DIVIDER_PT: f32 = 1.0
+
+/// Direction in which a split divides its space.
+@derive(Copy, Eq, Hash, Show)
+pub enum SplitDir {
+    /// Side-by-side (left | right).
+    Horizontal,
+    /// Stacked (top / bottom).
+    Vertical,
+}
+
+/// Cardinal focus navigation direction (`Alt+Arrows`).
+@derive(Copy, Eq, Hash, Show)
+pub enum FocusDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// One node in the flat split-tree arena.
+@derive(Copy, Eq, Show)
+pub enum SplitNode {
+    /// Terminal pane identified by its stable `pane_id`.
+    Leaf(u64),
+    /// Binary split referencing two child node indices inside `SplitTree.nodes`.
+    Split { dir: SplitDir, ratio: f32, first: u64, second: u64 },
+}
+
+/// Computed logical rectangle of one visible pane inside the window (window-relative points).
+@derive(Copy, Eq, Show)
+pub struct PaneRect {
+    pane_id: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Computed logical rectangle of one 1 pt divider line between split panes.
+@derive(Copy, Eq, Show)
+pub struct DividerRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Flat arena binary split tree owned by each `Tab`.
+@derive(Eq, Show)
+pub struct SplitTree {
+    nodes: Vec<SplitNode>,
+    root: u64,
+}
+
+pub fn SplitTree.single(pane_id: u64) -> SplitTree {
+    SplitTree {
+        nodes: [SplitNode.Leaf(pane_id)],
+        root: 0u64,
+    }
+}
+
+priv fn find_leaf_node(tree: SplitTree, node_idx: u64, target_pane_id: u64) -> Option<u64> {
+    if node_idx >= tree.nodes.len() { return .None }
+    match tree.nodes[node_idx] {
+        .Leaf(pid) => if pid == target_pane_id { .Some(node_idx) } else { .None },
+        .Split { first, second, .. } => {
+            if find_leaf_node(tree, first, target_pane_id) is .Some(found) {
+                .Some(found)
+            } else {
+                find_leaf_node(tree, second, target_pane_id)
+            }
+        }
+    }
+}
+
+/// Splits the leaf `target_pane_id` in `dir`, placing `new_pane_id` in the second half (`50/50`).
+pub fn SplitTree.split_pane(mut tree: SplitTree, target_pane_id: u64, new_pane_id: u64, dir: SplitDir) -> bool {
+    let .Some(leaf_idx) = find_leaf_node(tree, tree.root, target_pane_id) else { return false }
+    let first_idx: u64 = tree.nodes.len()
+    tree.nodes.push(SplitNode.Leaf(target_pane_id))
+    let second_idx: u64 = tree.nodes.len()
+    tree.nodes.push(SplitNode.Leaf(new_pane_id))
+    tree.nodes[leaf_idx] = SplitNode.Split { dir, ratio: 0.5, first: first_idx, second: second_idx }
+    true
+}
+
+priv fn first_leaf_in(tree: SplitTree, node_idx: u64) -> Option<u64> {
+    if node_idx >= tree.nodes.len() { return .None }
+    match tree.nodes[node_idx] {
+        .Leaf(pid) => .Some(pid),
+        .Split { first, .. } => first_leaf_in(tree, first),
+    }
+}
+
+/// Removes `target_pane_id` from the tree, collapsing its parent split into its sibling.
+/// Returns the `pane_id` to focus next, or `.None` if `target_pane_id` was the last pane in the tab.
+pub fn SplitTree.remove_pane(mut tree: SplitTree, target_pane_id: u64) -> Option<u64> {
+    if tree.root >= tree.nodes.len() { return .None }
+    match tree.nodes[tree.root] {
+        .Leaf(pid) => {
+            if pid == target_pane_id { return .None } else { return .Some(pid) }
+        }
+        .Split { .. } => {}
+    }
+    let stack: Vec<u64> = [tree.root]
+    while stack.len() > 0u64 {
+        let cur: u64 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if cur >= tree.nodes.len() { continue }
+        match tree.nodes[cur] {
+            .Leaf(_) => {}
+            .Split { first, second, .. } => {
+                let first_is_target: bool = first < tree.nodes.len() && (tree.nodes[first] == SplitNode.Leaf(target_pane_id))
+                let second_is_target: bool = second < tree.nodes.len() && (tree.nodes[second] == SplitNode.Leaf(target_pane_id))
+                if first_is_target && second < tree.nodes.len() {
+                    let sib: SplitNode = tree.nodes[second]
+                    tree.nodes[cur] = sib
+                    return first_leaf_in(tree, cur)
+                }
+                if second_is_target && first < tree.nodes.len() {
+                    let sib: SplitNode = tree.nodes[first]
+                    tree.nodes[cur] = sib
+                    return first_leaf_in(tree, cur)
+                }
+                stack.push(first)
+                stack.push(second)
+            }
+        }
+    }
+    first_leaf_in(tree, tree.root)
+}
+
+priv fn layout_walk(
+    tree: SplitTree,
+    node_idx: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    mut panes_out: Vec<PaneRect>,
+    mut divs_out: Vec<DividerRect>,
+) {
+    if node_idx >= tree.nodes.len() || !(w > 0.0) || !(h > 0.0) { return }
+    match tree.nodes[node_idx] {
+        .Leaf(pid) => {
+            panes_out.push(PaneRect { pane_id: pid, x, y, w, h })
+        }
+        .Split { dir, ratio, first, second } => {
+            let r: f32 = if ratio < 0.15 { 0.15 } else if ratio > 0.85 { 0.85 } else { ratio }
+            match dir {
+                .Horizontal => {
+                    let usable: f32 = if w > SPLIT_DIVIDER_PT { w - SPLIT_DIVIDER_PT } else { w }
+                    let w1: f32 = usable * r
+                    let w2: f32 = usable - w1
+                    divs_out.push(DividerRect { x: x + w1, y, w: SPLIT_DIVIDER_PT, h })
+                    layout_walk(tree, first, x, y, w1, h, mut panes_out, mut divs_out)
+                    layout_walk(tree, second, x + w1 + SPLIT_DIVIDER_PT, y, w2, h, mut panes_out, mut divs_out)
+                }
+                .Vertical => {
+                    let usable: f32 = if h > SPLIT_DIVIDER_PT { h - SPLIT_DIVIDER_PT } else { h }
+                    let h1: f32 = usable * r
+                    let h2: f32 = usable - h1
+                    divs_out.push(DividerRect { x, y: y + h1, w, h: SPLIT_DIVIDER_PT })
+                    layout_walk(tree, first, x, y, w, h1, mut panes_out, mut divs_out)
+                    layout_walk(tree, second, x, y + h1 + SPLIT_DIVIDER_PT, w, h2, mut panes_out, mut divs_out)
+                }
+            }
+        }
+    }
+}
+
+/// Computes all visible pane rectangles and divider lines inside `(x, y, w, h)`.
+/// When `zoomed_pane_id` is `.Some(pid)`, that pane fills the entire viewport alone.
+pub fn compute_split_layout(
+    tree: SplitTree,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    zoomed_pane_id: Option<u64>,
+) -> (Vec<PaneRect>, Vec<DividerRect>) {
+    let panes: Vec<PaneRect> = []
+    let divs: Vec<DividerRect> = []
+    if zoomed_pane_id is .Some(pid) {
+        panes.push(PaneRect { pane_id: pid, x, y, w, h })
+        return (move panes, move divs)
+    }
+    layout_walk(tree, tree.root, x, y, w, h, mut panes, mut divs)
+    (move panes, move divs)
+}
+
+/// Returns the `PaneRect` containing point `(px, py)`.
+pub fn hit_test_panes(rects: [PaneRect], px: f32, py: f32) -> Option<PaneRect> {
+    let i: u64 = 0u64
+    while i < rects.len {
+        let r: PaneRect = rects[i]
+        if px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
+            return .Some(r)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the nearest neighboring pane in `dir` from `active_pane_id` (`Alt+Arrows`).
+pub fn find_neighbor_pane(rects: [PaneRect], active_pane_id: u64, dir: FocusDir) -> Option<u64> {
+    let cur_opt: Option<PaneRect> = .None
+    let i: u64 = 0u64
+    while i < rects.len {
+        if rects[i].pane_id == active_pane_id {
+            cur_opt = .Some(rects[i])
+            break
+        }
+        i += 1u64
+    }
+    let .Some(cur) = cur_opt else { return .None }
+    let cx: f32 = cur.x + cur.w * 0.5
+    let cy: f32 = cur.y + cur.h * 0.5
+    let best_id: Option<u64> = .None
+    let best_score: f32 = 1_000_000_000.0
+    let j: u64 = 0u64
+    while j < rects.len {
+        let r: PaneRect = rects[j]
+        if r.pane_id != active_pane_id {
+            let rx: f32 = r.x + r.w * 0.5
+            let ry: f32 = r.y + r.h * 0.5
+            let dx: f32 = rx - cx
+            let dy: f32 = ry - cy
+            let ok: bool = match dir {
+                .Left => dx < -1.0 && (r.y < cur.y + cur.h && r.y + r.h > cur.y),
+                .Right => dx > 1.0 && (r.y < cur.y + cur.h && r.y + r.h > cur.y),
+                .Up => dy < -1.0 && (r.x < cur.x + cur.w && r.x + r.w > cur.x),
+                .Down => dy > 1.0 && (r.x < cur.x + cur.w && r.x + r.w > cur.x),
+            }
+            if ok {
+                let primary: f32 = match dir {
+                    .Left => -dx,
+                    .Right => dx,
+                    .Up => -dy,
+                    .Down => dy,
+                }
+                let cross: f32 = match dir {
+                    .Left => if dy < 0.0 { -dy } else { dy },
+                    .Right => if dy < 0.0 { -dy } else { dy },
+                    .Up => if dx < 0.0 { -dx } else { dx },
+                    .Down => if dx < 0.0 { -dx } else { dx },
+                }
+                let score: f32 = primary + cross * 0.35
+                if score < best_score {
+                    best_score = score
+                    best_id = .Some(r.pane_id)
+                }
+            }
+        }
+        j += 1u64
+    }
+    best_id
+}

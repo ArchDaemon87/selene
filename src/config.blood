@@ -1,0 +1,498 @@
+/// Configuration, Omarchy path discovery, and CLI argument parsing for Selene (`namespace selene`).
+namespace selene
+
+pub const SELENE_VERSION: str = "0.1.0-beta"
+pub const DEFAULT_FONT_FAMILY: str = "VictorMono Nerd Font"
+pub const FALLBACK_FONT_FAMILY: str = "JetBrainsMono Nerd Font"
+/// Linux standard typography is 96 DPI while `pkg/ui`'s FreeType backend sizes at 72 DPI (`96/72 = 4/3`).
+pub const LINUX_PT_TO_UI_PX: f32 = 1.3333334
+pub const DEFAULT_FONT_SIZE_PT: f32 = 14.0
+pub const MIN_FONT_SIZE_PT: f32 = 8.0
+pub const MAX_FONT_SIZE_PT: f32 = 36.0
+pub const DEFAULT_SCROLLBACK_LINES: u64 = 25_000u64
+pub const DEFAULT_WINDOW_W: f32 = 1180.0
+pub const DEFAULT_WINDOW_H: f32 = 740.0
+
+/// Converts a Linux/Omarchy typographic point size (96 DPI, matching `shell.toml` / Qt / GTK)
+/// into the 72-DPI pixel size expected by `pkg/ui`'s Linux FreeType renderer.
+pub fn font_pt_to_render_px(pt: f32) -> f32 {
+    clamp_font_size(pt) * LINUX_PT_TO_UI_PX
+}
+
+/// When to show the top tab bar.
+@derive(Copy, Eq, Hash, Show)
+pub enum TabBarMode {
+    /// Hide with a single tab for maximum Hyprland tiling density; show with 2+ tabs.
+    Auto,
+    /// Always show the tab bar.
+    Always,
+    /// Never show the tab bar.
+    Never,
+}
+
+/// Terminal cursor shape preference (`block`, `bar`, or `underline`).
+@derive(Copy, Eq, Hash, Show)
+pub enum CursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
+
+pub fn CursorStyle.to_str(s: CursorStyle) -> str {
+    match s {
+        .Block => "block",
+        .Bar => "bar",
+        .Underline => "underline",
+    }
+}
+
+pub fn CursorStyle.from_str(s: str) -> Option<CursorStyle> {
+    if s == "block" { .Some(CursorStyle.Block) }
+    else if s == "bar" || s == "beam" { .Some(CursorStyle.Bar) }
+    else if s == "underline" { .Some(CursorStyle.Underline) }
+    else { .None }
+}
+
+/// Returns the VT520 DECSCUSR escape sequence matching `(style, blink)`.
+pub fn cursor_decscusr_seq(style: CursorStyle, blink: bool) -> str {
+    match style {
+        .Block => if blink { "\x1b[1 q" } else { "\x1b[2 q" },
+        .Underline => if blink { "\x1b[3 q" } else { "\x1b[4 q" },
+        .Bar => if blink { "\x1b[5 q" } else { "\x1b[6 q" },
+    }
+}
+
+/// Complete runtime configuration for a Selene session.
+@derive(Eq, Show)
+pub struct SeleneConfig {
+    shell: str,
+    shell_explicit: bool,
+    shell_args: Vec<str>,
+    cwd: str,
+    title: str,
+    font_family: str,
+    font_size_pt: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scrollback_lines: u64,
+    tab_bar: TabBarMode,
+    color_theme: str,
+    cursor_style: CursorStyle,
+    cursor_blink: bool,
+    copy_on_select: bool,
+    unfocused_dim: bool,
+    shell_integration: bool,
+    prompt_theme: str,
+    zsh_autosuggestions: bool,
+    vanilla: bool,
+    bg_alpha: f32,
+    demo: bool,
+    show_help: bool,
+    show_version: bool,
+    colors_toml_path: str,
+    shell_toml_path: str,
+    config_toml_path: str,
+}
+
+pub fn SeleneConfig.default() -> SeleneConfig {
+    SeleneConfig {
+        shell: "/bin/sh",
+        shell_explicit: false,
+        shell_args: [],
+        cwd: "",
+        title: "Selene",
+        font_family: DEFAULT_FONT_FAMILY,
+        font_size_pt: DEFAULT_FONT_SIZE_PT,
+        pad_x: 14.0,
+        pad_y: 12.0,
+        scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+        tab_bar: TabBarMode.Auto,
+        color_theme: "omarchy",
+        cursor_style: CursorStyle.Block,
+        cursor_blink: true,
+        copy_on_select: false,
+        unfocused_dim: true,
+        shell_integration: true,
+        prompt_theme: "darkblood",
+        zsh_autosuggestions: true,
+        vanilla: false,
+        bg_alpha: 1.0,
+        demo: false,
+        show_help: false,
+        show_version: false,
+        colors_toml_path: "",
+        shell_toml_path: "",
+        config_toml_path: "",
+    }
+}
+
+/// Applies the one-switch vanilla preset (`vanilla = true` strips all theming, prompt wrappers,
+/// autosuggestions, and unfocused dimming; `false` restores Selene defaults).
+pub fn apply_vanilla_mode(mut cfg: SeleneConfig, enabled: bool) {
+    cfg.vanilla = enabled
+    if enabled {
+        cfg.color_theme = "vanilla"
+        cfg.prompt_theme = "vanilla"
+        cfg.shell_integration = false
+        cfg.zsh_autosuggestions = false
+        cfg.unfocused_dim = false
+        cfg.bg_alpha = 1.0
+    } else {
+        cfg.color_theme = "omarchy"
+        cfg.prompt_theme = "darkblood"
+        cfg.shell_integration = true
+        cfg.zsh_autosuggestions = true
+        cfg.unfocused_dim = true
+    }
+}
+
+priv fn parse_bool_val(s: str) -> Option<bool> {
+    if s == "true" || s == "1" || s == "yes" || s == "on" {
+        .Some(true)
+    } else if s == "false" || s == "0" || s == "no" || s == "off" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_f32_val(s: str) -> Option<f32> {
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            let f: f32 = v.to_f32()
+            if std.f32.is_finite(f) { .Some(f) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Applies overrides from `~/.config/selene/config.toml` onto `cfg`.
+pub fn apply_selene_config_toml(mut cfg: SeleneConfig, toml_text: str) {
+    let kv: Map<str, str> = parse_flat_toml(toml_text)
+    if kv.get_view("font-family") is .Some(v) { cfg.font_family = v.to_owned() }
+    if kv.get_view("font_family") is .Some(v) { cfg.font_family = v.to_owned() }
+    if kv.get_view("shell") is .Some(v) {
+        cfg.shell = v.to_owned()
+        cfg.shell_explicit = true
+    }
+    if kv.get_view("title") is .Some(v) { cfg.title = v.to_owned() }
+    if kv.get_view("vanilla") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) {
+            if b { apply_vanilla_mode(mut cfg, true) }
+        }
+    }
+    if kv.get_view("theme") is .Some(v) { cfg.color_theme = v.to_owned() }
+    if kv.get_view("color-theme") is .Some(v) { cfg.color_theme = v.to_owned() }
+    if kv.get_view("cursor-style") is .Some(v) {
+        if CursorStyle.from_str(v) is .Some(cs) { cfg.cursor_style = cs }
+    }
+    if kv.get_view("unfocused-dim") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.unfocused_dim = b }
+    }
+    if kv.get_view("prompt-theme") is .Some(v) { cfg.prompt_theme = v.to_owned() }
+    if kv.get_view("shell-integration") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.shell_integration = b }
+    }
+    if kv.get_view("autosuggestions") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.zsh_autosuggestions = b }
+    }
+    if kv.get_view("zsh-autosuggestions") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.zsh_autosuggestions = b }
+    }
+    if kv.get_view("font-size") is .Some(v) {
+        if parse_f32_val(v) is .Some(sz) {
+            cfg.font_size_pt = clamp_font_size(sz)
+        }
+    }
+    if kv.get_view("font_size") is .Some(v) {
+        if parse_f32_val(v) is .Some(sz) {
+            cfg.font_size_pt = clamp_font_size(sz)
+        }
+    }
+    if kv.get_view("padding-x") is .Some(v) {
+        if parse_f32_val(v) is .Some(px) {
+            cfg.pad_x = clamp_f32(px, 0.0, 64.0)
+        }
+    }
+    if kv.get_view("padding-y") is .Some(v) {
+        if parse_f32_val(v) is .Some(py) {
+            cfg.pad_y = clamp_f32(py, 0.0, 64.0)
+        }
+    }
+    if kv.get_view("opacity") is .Some(v) {
+        if parse_f32_val(v) is .Some(op) {
+            cfg.bg_alpha = clamp_f32(op, 0.25, 1.0)
+        }
+    }
+    if kv.get_view("scrollback") is .Some(v) {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(lines) {
+            cfg.scrollback_lines = std.num.clamp(lines, 500u64, 200_000u64)
+        }
+    }
+    if kv.get_view("tab-bar") is .Some(v) {
+        if v == "always" { cfg.tab_bar = TabBarMode.Always }
+        else if v == "never" { cfg.tab_bar = TabBarMode.Never }
+        else if v == "auto" { cfg.tab_bar = TabBarMode.Auto }
+    }
+    if kv.get_view("cursor-blink") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.cursor_blink = b }
+    }
+    if kv.get_view("copy-on-select") is .Some(v) {
+        if parse_bool_val(v) is .Some(b) { cfg.copy_on_select = b }
+    }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_font_size(pt: f32) -> f32 {
+    clamp_f32(pt, MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT)
+}
+
+/// Parses CLI arguments (`--shell`, `--cwd`, `--title`, `--font`, `--font-size`, `--tab-bar`,
+/// `--demo`, `--version`, `--help`, `-e` / `--` command).
+pub fn apply_cli_args(mut cfg: SeleneConfig, args: [str]) {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+            return
+        }
+        if a == "-V" || a == "--version" {
+            cfg.show_version = true
+            return
+        }
+        if a == "--demo" {
+            cfg.demo = true
+            i += 1u64
+            continue
+        }
+        if a == "--vanilla" {
+            apply_vanilla_mode(mut cfg, true)
+            i += 1u64
+            continue
+        }
+        if a == "--theme" && i + 1u64 < args.len {
+            cfg.color_theme = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--prompt" && i + 1u64 < args.len {
+            cfg.prompt_theme = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--no-shell-integration" {
+            cfg.shell_integration = false
+            i += 1u64
+            continue
+        }
+        if a == "--no-autosuggestions" {
+            cfg.zsh_autosuggestions = false
+            i += 1u64
+            continue
+        }
+        if (a == "-e" || a == "--") && i + 1u64 < args.len {
+            cfg.shell = args[i + 1u64].clone()
+            cfg.shell_explicit = true
+            cfg.shell_args.clear()
+            let j: u64 = i + 2u64
+            while j < args.len {
+                cfg.shell_args.push(args[j].clone())
+                j += 1u64
+            }
+            return
+        }
+        if a == "--shell" && i + 1u64 < args.len {
+            cfg.shell = args[i + 1u64].clone()
+            cfg.shell_explicit = true
+            i += 2u64
+            continue
+        }
+        if (a == "--cwd" || a == "--working-directory") && i + 1u64 < args.len {
+            cfg.cwd = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--title" && i + 1u64 < args.len {
+            cfg.title = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--font" && i + 1u64 < args.len {
+            cfg.font_family = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--font-size" && i + 1u64 < args.len {
+            if parse_f32_val(args[i + 1u64]) is .Some(sz) {
+                cfg.font_size_pt = clamp_font_size(sz)
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--tab-bar" && i + 1u64 < args.len {
+            let mode: str = args[i + 1u64]
+            if mode == "always" { cfg.tab_bar = TabBarMode.Always }
+            else if mode == "never" { cfg.tab_bar = TabBarMode.Never }
+            else if mode == "auto" { cfg.tab_bar = TabBarMode.Auto }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// Resolves default paths, Omarchy `shell.toml`, `~/.config/selene/config.toml`, and CLI flags.
+pub fn load_config(args: [str]) -> SeleneConfig needs { std.sys.Env, std.sys.Fs } {
+    let cfg: SeleneConfig = SeleneConfig.default()
+    if std.sys.Env.var("SHELL") is .Some(sh) {
+        if sh.len() > 0u64 { cfg.shell = move sh }
+    }
+    if std.sys.Env.var("PWD") is .Some(pwd) {
+        if pwd.len() > 0u64 { cfg.cwd = move pwd }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if cfg.cwd.len() == 0u64 && home.len() > 0u64 {
+        cfg.cwd = home.clone()
+    }
+    let xdg_state: str = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) => if v.len() > 0u64 { move v } else if home.len() > 0u64 { std.path.join(home, ".local/state") } else { "" },
+        .None => if home.len() > 0u64 { std.path.join(home, ".local/state") } else { "" },
+    }
+    let xdg_config: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) => if v.len() > 0u64 { move v } else if home.len() > 0u64 { std.path.join(home, ".config") } else { "" },
+        .None => if home.len() > 0u64 { std.path.join(home, ".config") } else { "" },
+    }
+    if xdg_state.len() > 0u64 {
+        cfg.colors_toml_path = std.path.join(xdg_state, "omarchy/current/theme/colors.toml")
+    }
+    if xdg_config.len() > 0u64 {
+        cfg.shell_toml_path = std.path.join(xdg_config, "omarchy/shell.toml")
+        cfg.config_toml_path = std.path.join(xdg_config, "selene/config.toml")
+    }
+    // 1. Omarchy shell font base size
+    if cfg.shell_toml_path.len() > 0u64 {
+        let raw_shell: Option<str> = try { .Some(std.sys.Fs.read_text(cfg.shell_toml_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if raw_shell is .Some(text) {
+            if parse_shell_toml_font_size(text) is .Some(sz) {
+                cfg.font_size_pt = sz
+            }
+        }
+    }
+    // 2. User overrides in ~/.config/selene/config.toml
+    if cfg.config_toml_path.len() > 0u64 {
+        let raw_cfg: Option<str> = try { .Some(std.sys.Fs.read_text(cfg.config_toml_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if raw_cfg is .Some(text) {
+            apply_selene_config_toml(mut cfg, text)
+        }
+    }
+    // 3. CLI arguments win over config files
+    apply_cli_args(mut cfg, args)
+    cfg
+}
+
+/// Reads and parses Omarchy's active `colors.toml` (falling back to dark theme if absent).
+/// Returns `(theme, raw_text)` so the caller can detect live changes cheaply.
+pub fn load_omarchy_theme(colors_path: str) -> (SeleneTheme, str) needs { std.sys.Fs } {
+    if colors_path.len() == 0u64 {
+        return (SeleneTheme.fallback_dark(), "")
+    }
+    let raw: Option<str> = try { .Some(std.sys.Fs.read_text(colors_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match move raw {
+        .Some(text) => {
+            let th: SeleneTheme = parse_omarchy_colors(text)
+            (move th, move text)
+        }
+        .None => (SeleneTheme.fallback_dark(), ""),
+    }
+}
+
+/// Serializes the active user preferences to `~/.config/selene/config.toml` format.
+pub fn serialize_selene_config(cfg: SeleneConfig) -> str {
+    let tab_str: str = match cfg.tab_bar {
+        .Auto => "auto",
+        .Always => "always",
+        .Never => "never",
+    }
+    let op_pct: u64 = (clamp_f32(cfg.bg_alpha, 0.25, 1.0) * 100.0 + 0.5).to_u64()
+    let op_str: str = if op_pct >= 100u64 {
+        "1.0"
+    } else {
+        let s: str = "0."
+        if op_pct < 10u64 { s.push("0") }
+        std.text.push_u64(mut s, op_pct)
+        s
+    }
+    let out: str = "# Selene configuration — saved via Command Palette (Ctrl+Shift+P)\n"
+    out.push("vanilla = ")
+    out.push(if cfg.vanilla { "true\n" } else { "false\n" })
+    out.push("color-theme = \"")
+    out.push(cfg.color_theme)
+    out.push("\"\nprompt-theme = \"")
+    out.push(cfg.prompt_theme)
+    out.push("\"\nfont-family = \"")
+    out.push(cfg.font_family)
+    out.push("\"\nfont-size = ")
+    std.text.push_u64(mut out, (clamp_font_size(cfg.font_size_pt) + 0.5).to_u64())
+    out.push("\npadding-x = ")
+    std.text.push_u64(mut out, (clamp_f32(cfg.pad_x, 0.0, 64.0) + 0.5).to_u64())
+    out.push("\npadding-y = ")
+    std.text.push_u64(mut out, (clamp_f32(cfg.pad_y, 0.0, 64.0) + 0.5).to_u64())
+    out.push("\nscrollback = ")
+    std.text.push_u64(mut out, cfg.scrollback_lines)
+    out.push("\ntab-bar = \"")
+    out.push(tab_str)
+    out.push("\"\ncursor-style = \"")
+    out.push(cfg.cursor_style.to_str())
+    out.push("\"\ncursor-blink = ")
+    out.push(if cfg.cursor_blink { "true\n" } else { "false\n" })
+    out.push("copy-on-select = ")
+    out.push(if cfg.copy_on_select { "true\n" } else { "false\n" })
+    out.push("unfocused-dim = ")
+    out.push(if cfg.unfocused_dim { "true\n" } else { "false\n" })
+    out.push("shell-integration = ")
+    out.push(if cfg.shell_integration { "true\n" } else { "false\n" })
+    out.push("autosuggestions = ")
+    out.push(if cfg.zsh_autosuggestions { "true\n" } else { "false\n" })
+    out.push("opacity = ")
+    out.push(op_str)
+    out.push("\n")
+    out
+}
+
+/// Persists `cfg` to `cfg.config_toml_path` (`~/.config/selene/config.toml`).
+pub fn save_selene_config(cfg: SeleneConfig) -> bool needs { std.sys.Fs } {
+    if cfg.config_toml_path.len() == 0u64 { return false }
+    let parent: Option<str> = try { .Some(std.path.parent(cfg.config_toml_path)?) } catch { std.NotFound { .. } => .None }
+    if parent is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    }
+    try {
+        std.sys.write_text(cfg.config_toml_path, serialize_selene_config(cfg))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn help_text() -> str {
+    "Selene — GPU-accelerated terminal emulator written in Blood for Omarchy\n\nUsage:\n  selene [options] [-e|-- COMMAND [ARGS...]]\n\nOptions:\n  --theme NAME             omarchy | selene-nocturne | catppuccin-mocha | tokyo-night |\n                           dracula | gruvbox-dark | nord | rose-pine | vanilla\n  --prompt NAME            darkblood | minimal | powerline | robbyrussell | vanilla\n  --vanilla                Start completely vanilla (no theme sync, prompt, or autosuggestions)\n  --shell PATH             Shell executable (default: $$SHELL)\n  --cwd DIR                Initial working directory\n  --title TEXT             Initial window title\n  --font FAMILY            omarchy (Omarchy system font) or a Nerd Font family\n                           (default: VictorMono Nerd Font)\n  --font-size PT           Font size in points (default: Omarchy shell.toml or 14)\n  --tab-bar MODE           auto | always | never (default: auto)\n  --no-shell-integration   Disable Selene's built-in prompt integration\n  --no-autosuggestions     Disable Selene's built-in inline autosuggestions\n  --demo                   Open static ANSI/theme showcase without spawning a shell\n  -V, --version            Print version\n  -h, --help               Show this help\n\nShortcuts:\n  Ctrl+Shift+P             Command Palette (Tab switches Customization / Actions)\n  Ctrl+R                   Fuzzy Command History Picker\n  Right / End / Ctrl+F     Accept full inline autosuggestion\n  Alt+Right / Ctrl+Right   Accept next word of autosuggestion\n  Ctrl+Shift+D / E         Split pane right / down\n  Ctrl+Shift+X             Close active split pane\n  Ctrl+Shift+Z             Toggle split pane zoom\n  Alt+Arrows               Move focus between split panes\n  Ctrl+Shift+Up / Down     Jump to previous / next prompt (OSC 133)\n  Ctrl+Shift+T / W         New tab / Close tab\n  Ctrl+Tab / Shift+Tab     Next / previous tab\n  Alt+1..9                 Jump to tab 1..9\n  Ctrl+Shift+C / V         Copy / Paste\n  Ctrl+Shift+F             Find in scrollback\n  Ctrl+= / - / 0           Zoom font in / out / reset\n  Ctrl+Shift+R             Reload Omarchy theme\n"
+}

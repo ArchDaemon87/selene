@@ -1,0 +1,539 @@
+/// Multi-tab, split-pane terminal state, keyboard shortcuts, layout geometry, and toast notifications
+/// for Selene (`namespace selene`).
+namespace selene
+
+pub const TAB_BAR_HEIGHT_PT: f32 = 34.0
+pub const TAB_MIN_WIDTH_PT: f32 = 120.0
+pub const TAB_MAX_WIDTH_PT: f32 = 220.0
+pub const TAB_NEW_BTN_W_PT: f32 = 34.0
+pub const TAB_CLOSE_W_PT: f32 = 22.0
+pub const TOAST_DURATION_NS: u64 = 2_000_000_000u64
+pub const BELL_FLASH_NS: u64 = 350_000_000u64
+pub const THEME_POLL_INTERVAL_NS: u64 = 1_000_000_000u64
+pub const UNFOCUSED_DIM_ALPHA: f32 = 0.16
+
+/// Selene-level window/tab/split shortcut intercepted before forwarding keys to the active PTY.
+@derive(Copy, Eq, Hash, Show)
+pub enum SeleneShortcut {
+    OpenPalette,
+    OpenHistory,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    SelectTab(u64),
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    ToggleZoom,
+    FocusPane(FocusDir),
+    JumpPromptPrev,
+    JumpPromptNext,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ReloadTheme,
+    ToggleTabBar,
+}
+
+/// Hit-test result for a pointer click inside the top tab bar.
+@derive(Copy, Eq, Hash, Show)
+pub enum TabBarHit {
+    None,
+    SelectTab(u64),
+    CloseTab(u64),
+    NewTab,
+}
+
+/// Resolved GPU font face slots (Regular, Bold, Italic, Bold Italic) + matched family name.
+@derive(Eq, Show)
+pub struct FontFaces {
+    mono: u8,
+    bold: u8,
+    italic: u8,
+    bold_italic: u8,
+    family: str,
+}
+
+/// One terminal pane inside a tab (`Discard` — linear OS PTY/FdWake lives in `main.blood`).
+pub struct PaneSlot {
+    id: u64,
+    pane: ui.terminal.PaneState,
+    tracker: ui.terminal.InputTracker,
+    title: str,
+    cwd: str,
+    exited: bool,
+    exit_code: Option<u32>,
+    bell_until_ns: u64,
+    ghost: Option<GhostSuggestion>,
+    dismissed_prefix: str,
+}
+
+/// One open tab owning 1 or more split panes organized by `splits`.
+pub struct Tab {
+    id: u64,
+    panes: Vec<PaneSlot>,
+    splits: SplitTree,
+    active_pane_id: u64,
+    zoomed: bool,
+}
+
+/// Top-level Selene application state (`Discard` — 100% pure & headless-renderable).
+pub struct SeleneApp {
+    config: SeleneConfig,
+    theme: SeleneTheme,
+    last_colors_raw: str,
+    last_shell_raw: str,
+    last_theme_check_ns: u64,
+    tabs: Vec<Tab>,
+    active: u64,
+    next_tab_id: u64,
+    next_pane_id: u64,
+    view_w: f32,
+    view_h: f32,
+    font_size_pt: f32,
+    base_font_size_pt: f32,
+    metrics: ui.terminal.CellMetrics,
+    faces: FontFaces,
+    history: SuggestHistory,
+    overlay: SeleneOverlay,
+    pointer_x: f32,
+    pointer_y: f32,
+    toast_text: str,
+    toast_until_ns: u64,
+    should_quit: bool,
+}
+
+/// Pure decision: should the tab bar be visible for `tab_count` tabs under `mode`?
+pub fn tab_bar_visible(mode: TabBarMode, tab_count: u64) -> bool {
+    match mode {
+        .Always => true,
+        .Never => false,
+        .Auto => tab_count > 1u64,
+    }
+}
+
+/// Vertical height in logical points occupied by the tab bar (`0.0` when hidden).
+pub fn tab_bar_height(mode: TabBarMode, tab_count: u64) -> f32 {
+    if tab_bar_visible(mode, tab_count) { TAB_BAR_HEIGHT_PT } else { 0.0 }
+}
+
+/// Computes the drawable height in logical points left for the terminal viewport.
+pub fn terminal_viewport_height(window_h: f32, mode: TabBarMode, tab_count: u64) -> f32 {
+    let avail: f32 = window_h - tab_bar_height(mode, tab_count)
+    if avail < 16.0 { 16.0 } else { avail }
+}
+
+/// Width in logical points for each tab pill inside a tab bar of total width `bar_w`.
+pub fn tab_slot_width(bar_w: f32, tab_count: u64) -> f32 {
+    if tab_count == 0u64 { return TAB_MAX_WIDTH_PT }
+    let usable: f32 = bar_w - TAB_NEW_BTN_W_PT - 16.0
+    if usable <= TAB_MIN_WIDTH_PT { return TAB_MIN_WIDTH_PT }
+    let each: f32 = usable / tab_count.to_f32()
+    if each > TAB_MAX_WIDTH_PT { TAB_MAX_WIDTH_PT }
+    else if each < TAB_MIN_WIDTH_PT { TAB_MIN_WIDTH_PT }
+    else { each }
+}
+
+/// Hit-tests a click at `(x, y)` against the top tab bar.
+pub fn hit_test_tab_bar(
+    x: f32,
+    y: f32,
+    window_w: f32,
+    mode: TabBarMode,
+    tab_count: u64,
+) -> TabBarHit {
+    let bar_h: f32 = tab_bar_height(mode, tab_count)
+    if bar_h <= 0.0 || y < 0.0 || y >= bar_h || x < 0.0 || x > window_w {
+        return TabBarHit.None
+    }
+    let slot_w: f32 = tab_slot_width(window_w, tab_count)
+    let tabs_end_x: f32 = 6.0 + slot_w * tab_count.to_f32()
+    if x >= 6.0 && x < tabs_end_x && tab_count > 0u64 {
+        let rel_x: f32 = x - 6.0
+        let idx: u64 = (rel_x / slot_w).to_u64()
+        if idx < tab_count {
+            let local_x: f32 = rel_x - idx.to_f32() * slot_w
+            if local_x >= slot_w - TAB_CLOSE_W_PT {
+                return TabBarHit.CloseTab(idx)
+            }
+            return TabBarHit.SelectTab(idx)
+        }
+    }
+    if x >= tabs_end_x && x <= tabs_end_x + TAB_NEW_BTN_W_PT {
+        return TabBarHit.NewTab
+    }
+    TabBarHit.None
+}
+
+/// Matches Selene window/tab/split/overlay shortcuts on Linux/Other host events.
+pub fn match_selene_shortcut(
+    code: i32,
+    mods: vt.KeyMods,
+    overlay_open: bool,
+) -> Option<SeleneShortcut> {
+    if overlay_open {
+        return .None
+    }
+    // Ctrl+R opens Selene's built-in fuzzy command history picker
+    if mods.ctrl && !mods.shift && !mods.alt && !mods.super_key && (code == 114i32 || code == 82i32) {
+        return .Some(SeleneShortcut.OpenHistory)
+    }
+    // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs
+    if code == ui.engine.HOST_KEY_TAB && mods.ctrl && !mods.alt && !mods.super_key {
+        return if mods.shift { .Some(SeleneShortcut.PrevTab) } else { .Some(SeleneShortcut.NextTab) }
+    }
+    // Alt+1..9 jump directly to tab 0..8
+    if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key && code >= 49i32 && code <= 57i32 {
+        return .Some(SeleneShortcut.SelectTab((code - 49i32).to_u64()))
+    }
+    // Alt+Arrows navigate split panes directionally
+    if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key {
+        if code == ui.engine.HOST_KEY_LEFT { return .Some(SeleneShortcut.FocusPane(FocusDir.Left)) }
+        if code == ui.engine.HOST_KEY_RIGHT { return .Some(SeleneShortcut.FocusPane(FocusDir.Right)) }
+        if code == ui.engine.HOST_KEY_UP { return .Some(SeleneShortcut.FocusPane(FocusDir.Up)) }
+        if code == ui.engine.HOST_KEY_DOWN { return .Some(SeleneShortcut.FocusPane(FocusDir.Down)) }
+    }
+    // Ctrl+Shift+<key> actions (standard Linux terminal convention)
+    if mods.ctrl && mods.shift && !mods.alt && !mods.super_key {
+        if code == ui.engine.HOST_KEY_UP { return .Some(SeleneShortcut.JumpPromptPrev) }
+        if code == ui.engine.HOST_KEY_DOWN { return .Some(SeleneShortcut.JumpPromptNext) }
+        let lower: i32 = if code >= 65i32 && code <= 90i32 { code + 32i32 } else { code }
+        if lower == 112i32 { return .Some(SeleneShortcut.OpenPalette) }   // P
+        if lower == 116i32 { return .Some(SeleneShortcut.NewTab) }        // T
+        if lower == 119i32 { return .Some(SeleneShortcut.CloseTab) }      // W
+        if lower == 100i32 { return .Some(SeleneShortcut.SplitRight) }    // D
+        if lower == 101i32 { return .Some(SeleneShortcut.SplitDown) }     // E
+        if lower == 120i32 { return .Some(SeleneShortcut.ClosePane) }     // X
+        if lower == 122i32 { return .Some(SeleneShortcut.ToggleZoom) }    // Z
+        if lower == 114i32 { return .Some(SeleneShortcut.ReloadTheme) }   // R
+        if lower == 98i32  { return .Some(SeleneShortcut.ToggleTabBar) }  // B
+    }
+    // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+    if mods.ctrl && !mods.alt && !mods.super_key {
+        if code == 61i32 || code == 43i32 { return .Some(SeleneShortcut.ZoomIn) }
+        if code == 45i32 || code == 95i32 { return .Some(SeleneShortcut.ZoomOut) }
+        if code == 48i32 && !mods.shift { return .Some(SeleneShortcut.ZoomReset) }
+    }
+    .None
+}
+
+/// Shortens a filesystem path or title for display in a compact tab pill.
+pub fn format_tab_title(raw_title: str, cwd: str, tab_num: u64) -> str {
+    let trimmed: str = raw_title.trim()
+    if trimmed.len() > 0u64 {
+        return truncate_label(trimmed, 24u64)
+    }
+    let clean_cwd: str = ui.terminal.strip_file_uri_cwd(cwd).trim()
+    if clean_cwd.len() > 0u64 {
+        let parts: Vec<str> = clean_cwd.split("/")
+        let i: u64 = parts.len()
+        while i > 0u64 {
+            i -= 1u64
+            if parts[i].len() > 0u64 {
+                return truncate_label(parts[i], 24u64)
+            }
+        }
+        return "/"
+    }
+    let out: str = "tab "
+    std.text.push_u64(mut out, tab_num)
+    out
+}
+
+priv fn truncate_label(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(if max_bytes > 3u64 { max_bytes - 3u64 } else { max_bytes })
+    let out: str = s[0u64..cut].clone()
+    out.push("...")
+    out
+}
+
+/// Clones a `ui.terminal.Theme` so each pane can receive its own owned copy.
+pub fn clone_term_theme(t: ui.terminal.Theme) -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: t.fg,
+        bg: t.bg,
+        cursor: t.cursor,
+        cursor_text: t.cursor_text,
+        selection_bg: t.selection_bg,
+        selection_alpha: t.selection_alpha,
+        match_bg: t.match_bg,
+        active_match_bg: t.active_match_bg,
+        link_color: t.link_color,
+        ansi: t.ansi,
+    }
+}
+
+/// Builds a configured `PaneState` matching Selene's current config, theme, metrics, and font faces.
+pub fn make_pane(
+    grid: vt.GridSize,
+    cfg: SeleneConfig,
+    theme: SeleneTheme,
+    metrics: ui.terminal.CellMetrics,
+    font_size_pt: f32,
+    faces: FontFaces,
+) -> ui.terminal.PaneState {
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
+        grid.rows,
+        grid.cols,
+        theme.kind,
+        cfg.scrollback_lines,
+        ui.terminal.HostPlatform.current(),
+    )
+    pane.mono_face = faces.mono
+    pane.bold_face = faces.bold
+    pane.italic_face = faces.italic
+    pane.bold_italic_face = faces.bold_italic
+    pane.cursor_blink_enabled = cfg.cursor_blink
+    pane.copy_on_select = cfg.copy_on_select
+    pane.bg_alpha = cfg.bg_alpha
+    pane.set_custom_theme(clone_term_theme(theme.term), theme.kind)
+    pane.set_metrics(metrics, font_pt_to_render_px(font_size_pt))
+    let dummy: Vec<ui.terminal.PaneAction> = []
+    let seq: str = cursor_decscusr_seq(cfg.cursor_style, cfg.cursor_blink)
+    pane.feed(std.bytes.of_str(seq).view_of(), 0u64, mut dummy)
+    pane
+}
+
+/// Finds the vector index of `pane_id` inside `tab.panes`.
+pub fn Tab.pane_index(tab: Tab, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tab.panes.len() {
+        if tab.panes[i].id == pane_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the vector index of the active pane inside `tab.panes`.
+pub fn Tab.active_pane_index(tab: Tab) -> Option<u64> {
+    if tab.panes.len() == 0u64 { return .None }
+    match tab.pane_index(tab.active_pane_id) {
+        .Some(idx) => .Some(idx),
+        .None => .Some(0u64),
+    }
+}
+
+/// Computes the tab's display title from its active pane.
+pub fn Tab.display_title(tab: Tab, tab_num: u64) -> str {
+    match tab.active_pane_index() {
+        .Some(idx) => format_tab_title(tab.panes[idx].title, tab.panes[idx].cwd, tab_num),
+        .None => format_tab_title("", "", tab_num),
+    }
+}
+
+/// True if any pane inside `tab` has an active bell flash at `now_ns`.
+pub fn Tab.has_bell(tab: Tab, now_ns: u64) -> bool {
+    let i: u64 = 0u64
+    while i < tab.panes.len() {
+        if tab.panes[i].bell_until_ns > now_ns { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Finds `(tab_idx, pane_idx)` across the entire app for a given stable `pane_id`.
+pub fn SeleneApp.find_pane(app: SeleneApp, pane_id: u64) -> Option<(u64, u64)> {
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        if app.tabs[ti].pane_index(pane_id) is .Some(pi) {
+            return .Some((ti, pi))
+        }
+        ti += 1u64
+    }
+    .None
+}
+
+/// Returns `(tab_idx, pane_idx)` for the currently focused pane.
+pub fn SeleneApp.active_coords(app: SeleneApp) -> Option<(u64, u64)> {
+    if app.active >= app.tabs.len() { return .None }
+    match app.tabs[app.active].active_pane_index() {
+        .Some(pi) => .Some((app.active, pi)),
+        .None => .None,
+    }
+}
+
+/// Computes visible split pane rects & dividers for tab `tab_idx` in window coordinates.
+pub fn SeleneApp.tab_layout(app: SeleneApp, tab_idx: u64) -> (Vec<PaneRect>, Vec<DividerRect>) {
+    if tab_idx >= app.tabs.len() { return ([], []) }
+    let bar_h: f32 = tab_bar_height(app.config.tab_bar, app.tabs.len())
+    let vp_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len())
+    let zoomed_id: Option<u64> = if app.tabs[tab_idx].zoomed && app.tabs[tab_idx].panes.len() > 1u64 {
+        .Some(app.tabs[tab_idx].active_pane_id)
+    } else {
+        .None
+    }
+    compute_split_layout(app.tabs[tab_idx].splits, 0.0, bar_h, app.view_w, vp_h, zoomed_id)
+}
+
+/// Updates `dim_alpha` and focus flags across all panes in all tabs based on `unfocused_dim`.
+pub fn SeleneApp.sync_pane_focus_visuals(mut app: SeleneApp, now_ns: u64) {
+    let dummy: Vec<ui.terminal.PaneAction> = []
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        let multi: bool = app.tabs[ti].panes.len() > 1u64 && !app.tabs[ti].zoomed
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            let is_focused: bool = (ti == app.active) && (app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id)
+            app.tabs[ti].panes[pi].pane.handle_input(ui.terminal.PaneInput.Focus(is_focused), now_ns, mut dummy)
+            app.tabs[ti].panes[pi].pane.dim_alpha = if multi && !is_focused && app.config.unfocused_dim {
+                UNFOCUSED_DIM_ALPHA
+            } else {
+                0.0
+            }
+            if !is_focused {
+                app.tabs[ti].panes[pi].ghost = .None
+            }
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+/// Shows a transient status toast in the bottom-right corner until `now_ns + TOAST_DURATION_NS`.
+pub fn SeleneApp.show_toast(mut app: SeleneApp, text: str, now_ns: u64) {
+    app.toast_text = text.clone()
+    app.toast_until_ns = now_ns + TOAST_DURATION_NS
+}
+
+/// Applies a new `SeleneTheme` to the app and every open pane immediately.
+pub fn SeleneApp.apply_theme(mut app: SeleneApp, move theme: SeleneTheme) {
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            app.tabs[ti].panes[pi].pane.set_custom_theme(clone_term_theme(theme.term), theme.kind)
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    app.theme = move theme
+}
+
+/// Applies live pane config flags (`bg_alpha`, `cursor_blink`, `copy_on_select`, `cursor_style`) to all panes.
+pub fn SeleneApp.apply_live_pane_prefs(mut app: SeleneApp, now_ns: u64) {
+    let seq: str = cursor_decscusr_seq(app.config.cursor_style, app.config.cursor_blink)
+    let seq_bytes: Vec<u8> = std.bytes.of_str(seq)
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            app.tabs[ti].panes[pi].pane.bg_alpha = app.config.bg_alpha
+            app.tabs[ti].panes[pi].pane.cursor_blink_enabled = app.config.cursor_blink
+            app.tabs[ti].panes[pi].pane.copy_on_select = app.config.copy_on_select
+            let dummy: Vec<ui.terminal.PaneAction> = []
+            app.tabs[ti].panes[pi].pane.feed(seq_bytes.view_of(), now_ns, mut dummy)
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    app.sync_pane_focus_visuals(now_ns)
+}
+
+/// Applies updated font face slots across all panes in all tabs.
+pub fn SeleneApp.apply_font_faces(mut app: SeleneApp, move faces: FontFaces) {
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            app.tabs[ti].panes[pi].pane.mono_face = faces.mono
+            app.tabs[ti].panes[pi].pane.bold_face = faces.bold
+            app.tabs[ti].panes[pi].pane.italic_face = faces.italic
+            app.tabs[ti].panes[pi].pane.bold_italic_face = faces.bold_italic
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    app.faces = move faces
+}
+
+/// Applies updated cell metrics and font size to all panes across all tabs.
+pub fn SeleneApp.apply_metrics(
+    mut app: SeleneApp,
+    metrics: ui.terminal.CellMetrics,
+    font_size_pt: f32,
+) {
+    app.metrics = metrics
+    app.font_size_pt = font_size_pt
+    let render_px: f32 = font_pt_to_render_px(font_size_pt)
+    let ti: u64 = 0u64
+    while ti < app.tabs.len() {
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            app.tabs[ti].panes[pi].pane.set_metrics(metrics, render_px)
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+/// Switches the active tab index, clamping safely and updating focus visuals.
+pub fn SeleneApp.focus_tab(mut app: SeleneApp, idx: u64, now_ns: u64) -> bool {
+    if app.tabs.len() == 0u64 || idx >= app.tabs.len() || idx == app.active {
+        return false
+    }
+    app.active = idx
+    if app.tabs[idx].active_pane_index() is .Some(pi) {
+        app.tabs[idx].panes[pi].bell_until_ns = 0u64
+    }
+    app.sync_pane_focus_visuals(now_ns)
+    true
+}
+
+/// Switches focus to `pane_id` inside the active tab.
+pub fn SeleneApp.focus_pane_id(mut app: SeleneApp, pane_id: u64, now_ns: u64) -> bool {
+    if app.active >= app.tabs.len() { return false }
+    if app.tabs[app.active].active_pane_id == pane_id { return false }
+    let .Some(pi) = app.tabs[app.active].pane_index(pane_id) else { return false }
+    app.tabs[app.active].active_pane_id = pane_id
+    app.tabs[app.active].panes[pi].bell_until_ns = 0u64
+    app.sync_pane_focus_visuals(now_ns)
+    true
+}
+
+/// Cycles the active tab forward (`+1`) or backward (`-1`).
+pub fn SeleneApp.cycle_tab(mut app: SeleneApp, delta: i64, now_ns: u64) -> bool {
+    let n: u64 = app.tabs.len()
+    if n <= 1u64 { return false }
+    let next: u64 = if delta >= 0i64 {
+        (app.active + 1u64) % n
+    } else if app.active == 0u64 {
+        n - 1u64
+    } else {
+        app.active - 1u64
+    }
+    app.focus_tab(next, now_ns)
+}
+
+/// Returns the preferred working directory for spawning a new tab or split.
+pub fn SeleneApp.next_tab_cwd(app: SeleneApp) -> str {
+    if app.active_coords() is .Some((ti, pi)) {
+        let live: str = ui.terminal.strip_file_uri_cwd(app.tabs[ti].panes[pi].cwd).trim()
+        if live.len() > 0u64 { return live }
+    }
+    app.config.cwd.clone()
+}
+
+/// Recomputes the inline ghost autosuggestion for the currently focused pane.
+pub fn SeleneApp.refresh_active_ghost(mut app: SeleneApp) -> bool {
+    let .Some((ti, pi)) = app.active_coords() else { return false }
+    let modal_open: bool = !(app.overlay is SeleneOverlay.None)
+    let next: Option<GhostSuggestion> = if !modal_open && app.config.zsh_autosuggestions && !app.config.demo && !app.tabs[ti].panes[pi].exited {
+        compute_ghost_suggestion(app.tabs[ti].panes[pi].pane, app.history, app.tabs[ti].panes[pi].dismissed_prefix)
+    } else {
+        .None
+    }
+    if app.tabs[ti].panes[pi].dismissed_prefix.len() > 0u64 {
+        let cur_prefix: str = match extract_prompt_input(app.tabs[ti].panes[pi].pane) {
+            .Some((_, _, p)) => move p,
+            .None => "",
+        }
+        if cur_prefix != app.tabs[ti].panes[pi].dismissed_prefix {
+            app.tabs[ti].panes[pi].dismissed_prefix = ""
+        }
+    }
+    let changed: bool = app.tabs[ti].panes[pi].ghost != next
+    app.tabs[ti].panes[pi].ghost = move next
+    changed
+}
