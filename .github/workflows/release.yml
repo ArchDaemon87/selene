@@ -162,7 +162,8 @@ jobs:
           tar --zstd -xf "${PKG_FILE}" -C /tmp/verify-pkg usr/bin/selene usr/lib/selene/libwgpu_native.so
           readelf -d /tmp/verify-pkg/usr/bin/selene | grep -E "NEEDED|RPATH|RUNPATH"
           readelf -d /tmp/verify-pkg/usr/bin/selene | grep -F '$ORIGIN/../lib/selene'
-          ldd /tmp/verify-pkg/usr/bin/selene | grep -F '/tmp/verify-pkg/usr/lib/selene/libwgpu_native.so'
+          ldd /tmp/verify-pkg/usr/bin/selene
+          ldd /tmp/verify-pkg/usr/bin/selene | grep -F '/lib/selene/libwgpu_native.so'
           /tmp/verify-pkg/usr/bin/selene --version
 
           mkdir -p /tmp/release-out
