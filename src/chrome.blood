@@ -635,11 +635,11 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
         }) { mut v =>
             v.describe_dialog()
             v.row("pal_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
-                v.row("pal_tab_cust", ui.Box { style: if is_cust { tab_active_st } else { tab_inactive_st }, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
-                    v.text("tc", "Customization", if is_cust { tab_active_txt } else { tab_inactive_txt })
-                }
                 v.row("pal_tab_act", ui.Box { style: if !is_cust { tab_active_st } else { tab_inactive_st }, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
                     v.text("ta", "Actions", if !is_cust { tab_active_txt } else { tab_inactive_txt })
+                }
+                v.row("pal_tab_cust", ui.Box { style: if is_cust { tab_active_st } else { tab_inactive_st }, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
+                    v.text("tc", "Customization", if is_cust { tab_active_txt } else { tab_inactive_txt })
                 }
                 v.row("pal_tab_spacer", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
                 v.text("pal_tab_hint", "Tab ⇄", hint_st)

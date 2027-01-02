@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.1.4-beta)"
+        description: "Release tag to build (e.g. v0.1.5-beta)"
         required: true
-        default: "v0.1.4-beta"
+        default: "v0.1.5-beta"
 
 permissions:
   contents: write
@@ -102,7 +102,7 @@ jobs:
             echo ""
             echo "==> ${PKGNAME} (${EDITION} edition) is installed!"
             echo "  - Launch from app launcher or run: selene"
-            echo "  - Open Command Palette (Customization / Actions) : Ctrl+Shift+P (Tab switches tabs, Space toggles settings)"
+            echo "  - Open Command Palette (Actions / Customization) : Ctrl+Shift+P (Tab switches tabs, Space toggles settings)"
             echo "  - Start in pure Vanilla Mode                     : selene --vanilla"
             echo "  - ${EXTRA_INSTALL_NOTE}"
             echo ""

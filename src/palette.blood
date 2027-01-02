@@ -8,8 +8,8 @@ namespace selene
 /// Top-level tab inside the Command Palette (`Tab` toggles between them).
 @derive(Copy, Eq, Hash, Show)
 pub enum PaletteTab {
-    Customization,
     Actions,
+    Customization,
 }
 
 /// Executable action surfaced inside Selene's Command Palette.

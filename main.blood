@@ -1531,7 +1531,7 @@ priv fn handle_host_event(
         // Consume clicks inside the bottom native GPU status bar (right edge opens Command Palette)
         if status_h > 0.0 && y >= status_top {
             if x >= app.view_w - 140.0 {
-                app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Customization))
+                app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Actions))
                 return (true, false)
             }
             return (false, false)
@@ -1650,7 +1650,7 @@ priv fn handle_host_event(
         if match_selene_shortcut(ev.a, mods, pane_overlay_open, search_mode) is .Some(sc) {
             match sc {
                 .OpenPalette => {
-                    app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Customization))
+                    app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Actions))
                 }
                 .OpenHistory => {
                     app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState.open(app.history))
