@@ -5,5 +5,24 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 mkdir -p "$root/build"
-blood build --release selene.main -o "$root/build/selene"
-echo "Built build/selene"
+
+mode="${1:-omarchy}"
+case "$mode" in
+  omarchy)
+    blood build --release selene.main -o "$root/build/selene"
+    echo "Built build/selene (Omarchy edition)"
+    ;;
+  --arch|arch)
+    blood build --release selene.arch.main -o "$root/build/selene-arch"
+    echo "Built build/selene-arch (Vanilla Arch edition)"
+    ;;
+  --all|all)
+    blood build --release selene.main -o "$root/build/selene"
+    blood build --release selene.arch.main -o "$root/build/selene-arch"
+    echo "Built build/selene (Omarchy) and build/selene-arch (Vanilla Arch)"
+    ;;
+  *)
+    echo "Usage: bin/build [omarchy | --arch | --all]" >&2
+    exit 2
+    ;;
+esac

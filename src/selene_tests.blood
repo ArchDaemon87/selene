@@ -1,10 +1,12 @@
-/// Unit tests, property tests (`verify`), and headless UI render tests for Selene (`namespace selene`).
+/// Unit tests, regression tests, property tests (`verify`), and headless UI render tests
+/// for Selene (`namespace selene`).
 namespace selene
 
-test "parse_hex_color supports 6-digit, 3-digit, 8-digit, 0x, and rgba()" {
+test "parse_hex_color supports 6-digit, 3-digit, 8-digit, 0x, rgb(), and rgba()" {
     assert parse_hex_color("#65f5d4") == .Some(vt.Rgb { r: 101u8, g: 245u8, b: 212u8 })
     assert parse_hex_color("#10102a") == .Some(vt.Rgb { r: 16u8, g: 16u8, b: 42u8 })
     assert parse_hex_color("#fff") == .Some(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
+    assert parse_hex_color("rgb(fff)") == .Some(vt.Rgb { r: 255u8, g: 255u8, b: 255u8 })
     assert parse_hex_color("0x0a0b20") == .Some(vt.Rgb { r: 10u8, g: 11u8, b: 32u8 })
     assert parse_hex_color("rgba(65f5d4ff)") == .Some(vt.Rgb { r: 101u8, g: 245u8, b: 212u8 })
     assert parse_hex_color("#12345") == .None
@@ -27,14 +29,20 @@ test "parse_omarchy_colors parses real Omarchy dark colors.toml" {
     assert ui.terminal.srgb_contrast_ratio(th.term.cursor_text, th.term.cursor) >= 4.5
 }
 
-test "parse_omarchy_colors detects light mode and legacy color0/color7 aliases" {
-    let sample: str = "mode = \"light\"\ncolor0 = \"#f6f7fb\"\ncolor7 = \"#1d2026\"\ncolor1 = \"#cc241d\"\naccent = \"#0969da\"\n"
+test "parse_omarchy_colors light mode uses accessible light fallback and bright_black alias" {
+    let sample: str = "mode = \"light\"\ncolor0 = \"#f6f7fb\"\ncolor7 = \"#1d2026\"\ncolor1 = \"#cc241d\"\naccent = \"#0969da\"\nbright_black = \"#57606a\"\n"
     let th: SeleneTheme = parse_omarchy_colors(sample)
     assert th.kind == ui.terminal.ThemeKind.Light
     assert th.term.bg == vt.Rgb { r: 246u8, g: 247u8, b: 251u8 }
     assert th.term.fg == vt.Rgb { r: 29u8, g: 32u8, b: 38u8 }
     assert th.term.ansi[1u64] == vt.Rgb { r: 204u8, g: 36u8, b: 29u8 }
+    assert th.term.ansi[8u64] == vt.Rgb { r: 87u8, g: 96u8, b: 106u8 }
     assert ui.terminal.srgb_contrast_ratio(th.tab_fg, th.tab_active_bg) >= 4.5
+    assert ui.terminal.srgb_contrast_ratio(th.tab_muted_fg, th.tab_inactive_bg) >= 3.0
+
+    let minimal_light: SeleneTheme = parse_omarchy_colors("mode = \"light\"\n")
+    assert minimal_light.kind == ui.terminal.ThemeKind.Light
+    assert ui.terminal.srgb_contrast_ratio(minimal_light.term.fg, minimal_light.term.bg) >= 7.0
 }
 
 test "all built-in color palettes load cleanly with accessible contrast" {
@@ -61,9 +69,10 @@ test "all built-in color palettes load cleanly with accessible contrast" {
     assert builtin_palette("unknown-theme") == .None
 }
 
-test "parse_shell_toml_font_size respects [font] section and 96-DPI scaling" {
+test "parse_shell_toml_font_size supports integer and float sizes with 96-DPI scaling" {
     let sample: str = "[general]\nbase-size = 99\n\n[font]\nbase-size = 14 # Omarchy default\n"
     assert parse_shell_toml_font_size(sample) == .Some(14.0)
+    assert parse_shell_toml_font_size("[font]\nbase-size = 13.5\n") == .Some(13.5)
     assert parse_shell_toml_font_size("[font]\nbase-size = 4\n") == .Some(9.0)
     assert parse_shell_toml_font_size("[font]\nbase-size = 42\n") == .Some(24.0)
     assert parse_shell_toml_font_size("[other]\nbase-size = 14\n") == .None
@@ -71,63 +80,87 @@ test "parse_shell_toml_font_size respects [font] section and 96-DPI scaling" {
     assert px14 > 18.6 && px14 < 18.75
 }
 
-test "config toml, vanilla toggle, CLI flags, and save round-trip" {
-    let cfg: SeleneConfig = SeleneConfig.default()
-    apply_selene_config_toml(mut cfg, "color-theme = \"catppuccin-mocha\"\nprompt-theme = \"powerline\"\nfont-family = \"JetBrainsMono Nerd Font\"\nfont-size = 15\npadding-x = 16\ntab-bar = \"always\"\ncursor-style = \"bar\"\nscrollback = 50000\ncopy-on-select = true\nopacity = 0.92\n")
-    assert cfg.color_theme == "catppuccin-mocha"
-    assert cfg.prompt_theme == "powerline"
-    assert cfg.cursor_style == CursorStyle.Bar
-    assert cfg.font_family == "JetBrainsMono Nerd Font"
-    assert cfg.font_size_pt == 15.0
-    assert cfg.pad_x == 16.0
-    assert cfg.tab_bar == TabBarMode.Always
-    assert cfg.scrollback_lines == 50_000u64
-    assert cfg.copy_on_select == true
-    assert cfg.bg_alpha > 0.91 && cfg.bg_alpha < 0.93
+test "config toml, edition scoping, fractional font-size round-trip, prompt theme, escaping, and vanilla mode" {
+    let arch_cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.VanillaArch)
+    apply_selene_config_toml(mut arch_cfg, "color-theme = \"catppuccin-mocha\"\nprompt-theme = \"powerline\"\nfont-family = \"JetBrainsMono Nerd Font\"\nfont-size = 13.5\npadding-x = 16.5\ntitle = \"Selene \\\"Beta\\\"\"\ntab-bar = \"always\"\nstatus-bar = false\ncursor-style = \"bar\"\nscrollback = 50000\ncopy-on-select = true\nopacity = 0.85\n")
+    assert arch_cfg.color_theme == "catppuccin-mocha"
+    assert arch_cfg.prompt_theme == "powerline"
+    assert arch_cfg.cursor_style == CursorStyle.Bar
+    assert arch_cfg.font_family == "JetBrainsMono Nerd Font"
+    assert arch_cfg.font_size_pt == 13.5
+    assert arch_cfg.pad_x == 16.5
+    assert arch_cfg.title == "Selene \"Beta\""
+    assert arch_cfg.tab_bar == TabBarMode.Always
+    assert arch_cfg.status_bar == false
+    assert arch_cfg.scrollback_lines == 50_000u64
+    assert arch_cfg.copy_on_select == true
+    assert arch_cfg.bg_alpha > 0.84 && arch_cfg.bg_alpha < 0.86
 
-    // Serialize and re-parse round-trip
-    let saved: str = serialize_selene_config(cfg)
-    let reloaded: SeleneConfig = SeleneConfig.default()
+    let saved: str = serialize_selene_config(arch_cfg)
+    assert saved.contains("font-size = 13.5")
+    assert saved.contains("padding-x = 16.5")
+    assert saved.contains("prompt-theme = \"powerline\"")
+    assert saved.contains("color-theme = \"catppuccin-mocha\"")
+    assert saved.contains("status-bar = false")
+    let reloaded: SeleneConfig = SeleneConfig.default_for(SeleneEdition.VanillaArch)
     apply_selene_config_toml(mut reloaded, saved)
     assert reloaded.color_theme == "catppuccin-mocha"
     assert reloaded.prompt_theme == "powerline"
+    assert reloaded.font_size_pt == 13.5
+    assert reloaded.pad_x == 16.5
+    assert reloaded.title == "Selene \"Beta\""
+    assert reloaded.status_bar == false
     assert reloaded.cursor_style == CursorStyle.Bar
     assert reloaded.tab_bar == TabBarMode.Always
     assert reloaded.copy_on_select == true
 
-    // Vanilla mode disables extras cleanly
+    // Omarchy edition ignores font/theme overrides in config.toml and omits them when saving
+    let om_cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
+    apply_selene_config_toml(mut om_cfg, "color-theme = \"dracula\"\nfont-family = \"Hack Nerd Font\"\nprompt-theme = \"minimal\"\n")
+    assert om_cfg.color_theme == "omarchy"
+    assert om_cfg.font_family == "omarchy"
+    assert om_cfg.prompt_theme == "minimal"
+    let om_saved: str = serialize_selene_config(om_cfg)
+    assert !om_saved.contains("color-theme")
+    assert !om_saved.contains("font-family")
+    assert om_saved.contains("prompt-theme = \"minimal\"")
+
     apply_cli_args(mut reloaded, ["--vanilla"])
     assert reloaded.vanilla == true
     assert reloaded.color_theme == "vanilla"
     assert reloaded.prompt_theme == "vanilla"
-    assert reloaded.shell_integration == false
-    assert reloaded.zsh_autosuggestions == false
+    assert reloaded.status_bar == false
+    assert reloaded.autosuggestions == false
 }
 
-test "tab bar visibility, geometry, and hit testing" {
+test "tab bar & status bar geometry and gap-aware hit testing across many tabs" {
     assert !tab_bar_visible(TabBarMode.Auto, 1u64)
     assert tab_bar_visible(TabBarMode.Auto, 2u64)
     assert tab_bar_visible(TabBarMode.Always, 1u64)
     assert !tab_bar_visible(TabBarMode.Never, 4u64)
     assert tab_bar_height(TabBarMode.Auto, 1u64) == 0.0
     assert tab_bar_height(TabBarMode.Auto, 2u64) == TAB_BAR_HEIGHT_PT
+    assert status_bar_height(true) == STATUS_BAR_HEIGHT_PT
+    assert status_bar_height(false) == 0.0
+    assert terminal_viewport_height(700.0, TabBarMode.Auto, 2u64, true) == 700.0 - TAB_BAR_HEIGHT_PT - STATUS_BAR_HEIGHT_PT
 
-    let slot_w: f32 = tab_slot_width(1000.0, 2u64)
-    assert hit_test_tab_bar(20.0, 12.0, 1000.0, TabBarMode.Auto, 2u64) == TabBarHit.SelectTab(0u64)
-    assert hit_test_tab_bar(6.0 + slot_w - 5.0, 12.0, 1000.0, TabBarMode.Auto, 2u64) == TabBarHit.CloseTab(0u64)
-    assert hit_test_tab_bar(6.0 + slot_w + 15.0, 12.0, 1000.0, TabBarMode.Auto, 2u64) == TabBarHit.SelectTab(1u64)
-    assert hit_test_tab_bar(6.0 + slot_w * 2.0 + 10.0, 12.0, 1000.0, TabBarMode.Auto, 2u64) == TabBarHit.NewTab
-    assert hit_test_tab_bar(20.0, 45.0, 1000.0, TabBarMode.Auto, 2u64) == TabBarHit.None
+    let slot_w: f32 = tab_slot_width(1000.0, 5u64)
+    let stride: f32 = slot_w + TAB_GAP_PT
+    assert hit_test_tab_bar(20.0, 12.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.SelectTab(0u64)
+    assert hit_test_tab_bar(6.0 + slot_w - 5.0, 12.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.CloseTab(0u64)
+    assert hit_test_tab_bar(6.0 + slot_w + 2.0, 12.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.None
+    assert hit_test_tab_bar(6.0 + stride * 4.0 + 15.0, 12.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.SelectTab(4u64)
+    assert hit_test_tab_bar(6.0 + stride * 5.0 + 10.0, 12.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.NewTab
+    assert hit_test_tab_bar(20.0, 45.0, 1000.0, TabBarMode.Auto, 5u64) == TabBarHit.None
 }
 
-test "split tree splits, lays out rects, navigates neighbors, zooms, and collapses cleanly" {
+test "split tree splits, lays out rects, navigates neighbors, zooms, and compacts arena cleanly" {
     let tree: SplitTree = SplitTree.single(1u64)
     assert tree.split_pane(1u64, 2u64, SplitDir.Horizontal)
     assert tree.split_pane(2u64, 3u64, SplitDir.Vertical)
 
-    let (rects, divs) = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .None)
+    let rects: Vec<PaneRect> = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .None)
     assert rects.len() == 3u64
-    assert divs.len() == 2u64
     assert hit_test_panes(rects.view_of(), 100.0, 300.0) is .Some(PaneRect { pane_id: 1u64, .. })
     assert hit_test_panes(rects.view_of(), 750.0, 100.0) is .Some(PaneRect { pane_id: 2u64, .. })
     assert hit_test_panes(rects.view_of(), 750.0, 450.0) is .Some(PaneRect { pane_id: 3u64, .. })
@@ -137,16 +170,14 @@ test "split tree splits, lays out rects, navigates neighbors, zooms, and collaps
     assert find_neighbor_pane(rects.view_of(), 3u64, FocusDir.Up) == .Some(2u64)
     assert find_neighbor_pane(rects.view_of(), 3u64, FocusDir.Left) == .Some(1u64)
 
-    // Zoomed layout shows only the zoomed pane full-bleed
-    let (z_rects, z_divs) = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .Some(3u64))
+    let z_rects: Vec<PaneRect> = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .Some(3u64))
     assert z_rects.len() == 1u64
-    assert z_divs.len() == 0u64
     assert z_rects[0u64].pane_id == 3u64
 
-    // Removing pane 2 collapses vertical split back into pane 3
     let next: Option<u64> = tree.remove_pane(2u64)
     assert next == .Some(3u64)
-    let (after_rects, _) = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .None)
+    assert tree.nodes.len() == 3u64
+    let after_rects: Vec<PaneRect> = compute_split_layout(tree, 0.0, 0.0, 1000.0, 600.0, .None)
     assert after_rects.len() == 2u64
 }
 
@@ -156,6 +187,8 @@ test "shortcut matching covers palette, history, splits, prompt jump, tabs, and 
     let alt_only: vt.KeyMods = vt.KeyMods { shift: false, alt: true, ctrl: false, super_key: false, caps_lock: false, num_lock: false, alt_side: .Either }
 
     assert match_selene_shortcut(112i32, ctrl_shift, false) == .Some(SeleneShortcut.OpenPalette)
+    assert match_selene_shortcut(102i32, ctrl_shift, false, SearchMode.Fuzzy) == .Some(SeleneShortcut.OpenFuzzySearch)
+    assert match_selene_shortcut(102i32, ctrl_shift, false, SearchMode.Exact) == .None
     assert match_selene_shortcut(114i32, ctrl_only, false) == .Some(SeleneShortcut.OpenHistory)
     assert match_selene_shortcut(100i32, ctrl_shift, false) == .Some(SeleneShortcut.SplitRight)
     assert match_selene_shortcut(101i32, ctrl_shift, false) == .Some(SeleneShortcut.SplitDown)
@@ -168,90 +201,249 @@ test "shortcut matching covers palette, history, splits, prompt jump, tabs, and 
     assert match_selene_shortcut(116i32, ctrl_shift, true) == .None
 }
 
-test "Command Palette tabs (Customization / Actions) and History Picker fuzzy ranking" {
-    let cfg: SeleneConfig = SeleneConfig.default()
-    let cat: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Customization, "catp")
+test "Command Palette separates Omarchy vs Vanilla Arch themes/fonts and includes native Prompt Styles" {
+    // Omarchy edition: NO Theme: or Font: items (managed by Omarchy), YES Prompt: items!
+    let om_cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
+    let om_all: Vec<PaletteItem> = build_palette_items_for_tab(om_cfg, PaletteTab.Customization)
+    let i: u64 = 0u64
+    while i < om_all.len() {
+        assert !(om_all[i].action is PaletteAction.SetColorTheme(_))
+        assert !(om_all[i].action is PaletteAction.SetFont(_))
+        i += 1u64
+    }
+    let db: Vec<PaletteItem> = filter_palette_items(om_cfg, PaletteTab.Customization, "darkblood")
+    assert db.len() >= 1u64
+    assert db[0u64].action == PaletteAction.SetPromptTheme("darkblood")
+
+    let om_sync: Vec<PaletteItem> = filter_palette_items(om_cfg, PaletteTab.Actions, "reload omarchy")
+    assert om_sync.len() >= 1u64
+    assert om_sync[0u64].action == PaletteAction.ReloadOmarchy
+
+    // Vanilla Arch edition: includes all built-in Color Themes, Nerd Fonts, and Prompt Styles
+    let arch_cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.VanillaArch)
+    let cat: Vec<PaletteItem> = filter_palette_items(arch_cfg, PaletteTab.Customization, "catp")
     assert cat.len() >= 1u64
     assert cat[0u64].action == PaletteAction.SetColorTheme("catppuccin-mocha")
 
-    let fira: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Customization, "fira")
+    let fira: Vec<PaletteItem> = filter_palette_items(arch_cfg, PaletteTab.Customization, "fira")
     assert fira.len() >= 1u64
     assert fira[0u64].action == PaletteAction.SetFont("FiraCode Nerd Font")
 
-    let omfont: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Customization, "omarchy system font")
-    assert omfont.len() >= 1u64
-    assert omfont[0u64].action == PaletteAction.SetFont("omarchy")
+    let pwr: Vec<PaletteItem> = filter_palette_items(arch_cfg, PaletteTab.Customization, "powerline")
+    assert pwr.len() >= 1u64
+    assert pwr[0u64].action == PaletteAction.SetPromptTheme("powerline")
 
-    let save: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Customization, "save def")
+    let sb: Vec<PaletteItem> = filter_palette_items(arch_cfg, PaletteTab.Customization, "status bar")
+    assert sb.len() >= 1u64
+    assert sb[0u64].action == PaletteAction.ToggleStatusBar
+
+    let arch_sync: Vec<PaletteItem> = filter_palette_items(arch_cfg, PaletteTab.Actions, "reload omarchy")
+    assert arch_sync.len() == 0u64
+
+    // Feature parity check: every Customization item in Omarchy must also exist in Vanilla Arch,
+    // and Vanilla Arch only adds the 6 Fonts + 8 Color Themes (14 items) on top!
+    let arch_all: Vec<PaletteItem> = build_palette_items_for_tab(arch_cfg, PaletteTab.Customization)
+    assert arch_all.len() == om_all.len() + 14u64
+    let oi: u64 = 0u64
+    while oi < om_all.len() {
+        let found: bool = false
+        let ai: u64 = 0u64
+        while ai < arch_all.len() {
+            if arch_all[ai].action == om_all[oi].action {
+                found = true
+                break
+            }
+            ai += 1u64
+        }
+        assert found
+        oi += 1u64
+    }
+    // Actions parity check: Omarchy adds only ReloadOmarchy on top of Vanilla Arch
+    let om_acts: Vec<PaletteItem> = build_palette_items_for_tab(om_cfg, PaletteTab.Actions)
+    let arch_acts: Vec<PaletteItem> = build_palette_items_for_tab(arch_cfg, PaletteTab.Actions)
+    assert om_acts.len() == arch_acts.len() + 1u64
+
+    let save: Vec<PaletteItem> = filter_palette_items(om_cfg, PaletteTab.Customization, "save def")
     assert save.len() >= 1u64
     assert save[0u64].action == PaletteAction.SaveDefaultConfig
 
-    let split: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Actions, "split right")
+    let split: Vec<PaletteItem> = filter_palette_items(om_cfg, PaletteTab.Actions, "split right")
     assert split.len() >= 1u64
     assert split[0u64].action == PaletteAction.SplitRight
 
     let h: SuggestHistory = SuggestHistory.new("")
-    h.ingest_text("git status\nsudo pacman -Syu\nblood check && blood test\n")
+    h.ingest_bytes(std.bytes.of_str("sudo pacman -Syu\ngit status\nprint alpha char\n").view_of())
     let res: Vec<str> = filter_history_entries(h, "pac", 10u64)
-    assert res.len() == 1u64
+    assert res.len() == 2u64
     assert res[0u64] == "sudo pacman -Syu"
 }
 
-test "all 5 prompt themes render cleanly for Bash and Zsh with live prompt-theme file & OSC 133 marks" {
-    let rc_b: str = render_bash_rc("darkblood")
-    assert rc_b.contains("_SELENE_PROMPT_FILE")
-    assert rc_b.contains("┌[") && rc_b.contains("took ") && rc_b.contains("") && rc_b.contains("➜")
-    assert rc_b.contains("_SELENE_ORIG_PS1")
-    assert rc_b.contains("]133;A") && rc_b.contains("]133;B") && rc_b.contains("]133;C")
+test "native Blood prompt engine renders all 4 styles with OSC 133/7 marks and yields on vanilla" {
+    let base: PromptContext = PromptContext {
+        style: "darkblood",
+        shell: PromptShell.Bash,
+        user: "vince",
+        host: "archbox",
+        cwd: "/home/vince/Work/selene",
+        home: "/home/vince",
+        git_branch: "main",
+        exit_status: 0i64,
+    }
+    let .Some(db) = render_prompt(base) else { assert false; return }
+    assert db.contains("vince")
+    assert db.contains("archbox")
+    assert db.contains("~/Work/selene")
+    assert db.contains("main")
+    assert db.contains("\x1b]133;A\x07")
+    assert db.contains("\x1b]133;B\x07")
+    assert db.contains("\x1b]7;file://archbox/home/vince/Work/selene\x07")
+    assert db.contains("\x01") && db.contains("\x02")
 
-    let rc_z: str = render_zsh_zshrc(ZshIntegrationOptions { prompt_theme: "powerline", autosuggestions: false }, "")
-    assert rc_z.contains("_SELENE_PROMPT_FILE") && rc_z.contains("") && rc_z.contains("133;A") && rc_z.contains("133;B")
+    let err_ctx: PromptContext = PromptContext { style: "darkblood", shell: PromptShell.Zsh, user: "vince", host: "archbox", cwd: "/tmp/100%", home: "/home/vince", git_branch: "", exit_status: 127i64 }
+    let .Some(err_p) = render_prompt(err_ctx) else { assert false; return }
+    assert err_p.contains("✗ 127")
+    assert err_p.contains("100%%")
+    assert err_p.contains("%{") && err_p.contains("%}")
+
+    let min_ctx: PromptContext = PromptContext { style: "minimal", shell: PromptShell.Raw, user: "u", host: "h", cwd: "/home/u/proj", home: "/home/u", git_branch: "dev", exit_status: 0i64 }
+    let .Some(min_p) = render_prompt(min_ctx) else { assert false; return }
+    assert min_p.contains("~/proj") && min_p.contains("dev") && min_p.contains("❯")
+
+    let pw_ctx: PromptContext = PromptContext { style: "powerline", shell: PromptShell.Raw, user: "u", host: "h", cwd: "/home/u", home: "/home/u", git_branch: "main", exit_status: 0i64 }
+    let .Some(pw_p) = render_prompt(pw_ctx) else { assert false; return }
+    assert pw_p.contains("~") && pw_p.contains("") && pw_p.contains("main")
+
+    let rr_ctx: PromptContext = PromptContext { style: "robbyrussell", shell: PromptShell.Raw, user: "u", host: "h", cwd: "/home/u/selene", home: "/home/u", git_branch: "main", exit_status: 1i64 }
+    let .Some(rr_p) = render_prompt(rr_ctx) else { assert false; return }
+    assert rr_p.contains("➜") && rr_p.contains("selene") && rr_p.contains("git:(") && rr_p.contains("main")
+
+    let van_ctx: PromptContext = PromptContext { style: "vanilla", shell: PromptShell.Bash, user: "u", host: "h", cwd: "/home/u", home: "/home/u", git_branch: "", exit_status: 0i64 }
+    assert render_prompt(van_ctx) == .None
 }
 
-test "native autosuggestion history normalizes Bash/Zsh formats, skips secrets & prompt chrome, and promotes recency" {
+test "transparency and process helpers format Hyprland 0.57 Lua set_prop and parse /proc/self/stat" {
+    assert format_opacity_value(1.0) == "1.0"
+    assert format_opacity_value(0.92) == "0.92"
+    assert format_opacity_value(0.85) == "0.85"
+    assert format_opacity_value(0.75) == "0.75"
+    assert hyprland_opacity_lua(4242u64, 0.85) == "hl.dispatch(hl.dsp.window.set_prop({ window = \"pid:4242\", prop = \"opacity\", value = \"0.85\" }))"
+    assert hyprland_blur_lua(4242u64, false) == "hl.dispatch(hl.dsp.window.set_prop({ window = \"pid:4242\", prop = \"no_blur\", value = \"1\" }))"
+    assert hyprland_blur_lua(4242u64, true) == "hl.dispatch(hl.dsp.window.set_prop({ window = \"pid:4242\", prop = \"no_blur\", value = \"0\" }))"
+    let blur_cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
+    assert blur_cfg.bg_blur == true
+    apply_cli_args(mut blur_cfg, ["--no-blur"])
+    assert blur_cfg.bg_blur == false
+    let blur_saved: str = serialize_selene_config(blur_cfg)
+    assert blur_saved.contains("blur = false")
+    let blur_item: Vec<PaletteItem> = filter_palette_items(blur_cfg, PaletteTab.Customization, "blur")
+    assert blur_item.len() >= 1u64
+    assert blur_item[0u64].action == PaletteAction.ToggleBackgroundBlur
+    assert blur_item[0u64].badge == "CLEAR"
+    assert parse_proc_self_pid("12345 (selene) S 1 12345") == .Some(12345u64)
+    assert parse_proc_self_pid("invalid") == .None
+    assert parse_proc_cmdline_argv0(std.bytes.of_str("./build/selene\x00--demo\x00").view_of()) == "./build/selene"
+    assert resolve_self_binary("/usr/bin/selene", "/tmp") == "/usr/bin/selene"
+    assert resolve_self_binary("./build/selene", "/home/vince/Work/selene") == "/home/vince/Work/selene/./build/selene"
+    assert resolve_self_binary("selene", "/tmp") == "selene"
+}
+
+test "pure-Blood Git HEAD parser and status bar CWD formatter work with zero forks" {
+    assert parse_git_head_content("ref: refs/heads/main\n") == "main"
+    assert parse_git_head_content("ref: refs/heads/feat/vulkan-status\n") == "feat/vulkan-status"
+    assert parse_git_head_content("c28f09053cb2fdabfd3bd6ee6aa8222ad3614309\n") == "c28f090"
+    assert parse_git_head_content("") == ""
+
+    assert shorten_cwd_for_status("/home/alice", "/home/alice") == "~"
+    assert shorten_cwd_for_status("/home/alice/Work/selene", "/home/alice") == "~/Work/selene"
+    assert shorten_cwd_for_status("file://host/home/alice/Work/selene", "/home/alice") == "~/Work/selene"
+    assert shorten_cwd_for_status("/etc/systemd", "/home/alice") == "/etc/systemd"
+}
+
+test "bucket-indexed autosuggestion history handles Zsh timestamps, skips secrets, and edits words" {
     assert normalize_history_line("  secret-token") == .None
     assert normalize_history_line("#1700000000") == .None
     assert normalize_history_line("└[~/Work/selene/build]> omarchy update") == .None
     assert normalize_history_line(": 1700000000:0;git status -sb\n") == .Some("git status -sb")
+    assert normalize_history_line(": note; echo hi") == .Some(": note; echo hi")
     assert normalize_history_line("blood check && blood test  \r\n") == .Some("blood check && blood test")
 
     let h: SuggestHistory = SuggestHistory.new("")
-    h.ingest_text("git status\ngit commit -m \"init\"\ngit status\n")
+    h.ingest_bytes(std.bytes.of_str("git status\ngit commit -m \"init\"\ngit status\n").view_of())
     assert h.suggest("git ") == .Some("status")
     assert h.suggest("git c") == .Some("ommit -m \"init\"")
     assert h.suggest("git status") == .None
     assert next_suggestion_word("status --short") == "status"
     assert next_suggestion_word("Work/selene/main.blood") == "Work/"
+    assert pop_last_word("git commit -m") == "git commit "
+    assert pop_last_word("git ") == ""
 }
 
-test "native autosuggestions read OSC 133 semantic input and suppress on output, alt-screen, and passwords" {
-    let cfg: SeleneConfig = SeleneConfig.default()
+test "native keystroke-tracked autosuggestions work with any prompt (Starship/plain) and verify screen echo" {
+    let cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
     let theme: SeleneTheme = SeleneTheme.fallback_dark()
     let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let grid: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let grid: vt.GridSize = vt.GridSize.new(24u64, 24u64)
     let faces: FontFaces = FontFaces { mono: ui.FACE_MONO, bold: ui.FACE_MONO, italic: ui.FACE_MONO, bold_italic: ui.FACE_MONO, family: "monospace" }
     let pane: ui.terminal.PaneState = make_pane(grid, cfg, theme, metrics, 14.0, faces)
     let hist: SuggestHistory = SuggestHistory.new("")
-    let _ = hist.record("sudo pacman -Syu")
+    let _ = hist.record("sudo pacman -Syu --noconfirm")
 
     let acts: Vec<ui.terminal.PaneAction> = []
-    pane.feed(std.bytes.of_str("\x1b]133;A\x07└[~]> \x1b]133;B\x07sudo p").view_of(), 100u64, mut acts)
-    assert compute_ghost_suggestion(pane, hist, "") == .Some(GhostSuggestion { row: 0u64, col: 12u64, prefix: "sudo p", suffix: "acman -Syu" })
-    assert compute_ghost_suggestion(pane, hist, "sudo p") == .None
+    // Arbitrary Starship-like prompt with NO OSC 133 marks at all!
+    pane.feed(std.bytes.of_str("~/sel > sudo p").view_of(), 100u64, mut acts)
+    assert compute_ghost_from_typed(pane, "sudo p", hist, "") == .Some(GhostSuggestion {
+        row: 0u64,
+        col: 14u64,
+        prefix: "sudo p",
+        suffix: "acman -Syu",
+        full_suffix: "acman -Syu --noconfirm",
+    })
+    // Dismissed prefix suppresses cleanly
+    assert compute_ghost_from_typed(pane, "sudo p", hist, "sudo p") == .None
+    // Screen-echo mismatch (e.g., running command or different prompt text) suppresses cleanly
+    assert compute_ghost_from_typed(pane, "git st", hist, "") == .None
 
+    // Password prompt suppresses cleanly
     pane.set_password_input(true)
-    assert compute_ghost_suggestion(pane, hist, "") == .None
+    assert compute_ghost_from_typed(pane, "sudo p", hist, "") == .None
     pane.set_password_input(false)
 
-    pane.feed(std.bytes.of_str("\x1b]133;C\x07").view_of(), 200u64, mut acts)
-    assert compute_ghost_suggestion(pane, hist, "") == .None
-
-    pane.feed(std.bytes.of_str("\x1b[?1049h\x1b]133;A\x07└[~]> \x1b]133;B\x07sudo p").view_of(), 300u64, mut acts)
-    assert compute_ghost_suggestion(pane, hist, "") == .None
+    // Alt-screen (nvim/btop) suppresses cleanly
+    pane.feed(std.bytes.of_str("\x1b[?1049hsudo p").view_of(), 200u64, mut acts)
+    assert compute_ghost_from_typed(pane, "sudo p", hist, "") == .None
 }
 
-test "headless SeleneApp renders split panes, Command Palette, and History Picker cleanly" {
-    let cfg: SeleneConfig = SeleneConfig.default()
+test "native Fuzzy Scrollback Search snapshots, ranks matches, and scrolls viewport to target line" {
+    let cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
+    let theme: SeleneTheme = SeleneTheme.fallback_dark()
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let grid: vt.GridSize = vt.GridSize.new(6u64, 40u64)
+    let faces: FontFaces = FontFaces { mono: ui.FACE_MONO, bold: ui.FACE_MONO, italic: ui.FACE_MONO, bold_italic: ui.FACE_MONO, family: "monospace" }
+    let pane: ui.terminal.PaneState = make_pane(grid, cfg, theme, metrics, 14.0, faces)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    pane.feed(std.bytes.of_str("line 01 alpha\r\nerror: failed in main.blood:42\r\nline 03 gamma\r\nline 04\r\nline 05\r\nline 06\r\nline 07\r\nline 08\r\nline 09\r\nline 10 tail\r\n").view_of(), 100u64, mut acts)
+    assert pane.term.scrollback_len() >= 4u64
+
+    let fs: FuzzySearchState = FuzzySearchState.open(pane.term)
+    assert fs.lines.len() >= 10u64
+    fs.query = "err main"
+    fs.refresh()
+    assert fs.matches.len() >= 1u64
+    assert fs.matches[0u64].text == "error: failed in main.blood:42"
+    let target_row: u64 = fs.matches[0u64].abs_row
+    assert target_row == 1u64
+
+    scroll_pane_to_abs_row(mut pane, target_row)
+    assert pane.term.viewport_offset() > 0u64
+    assert pane.selection is .Some(_)
+
+    let fz_item: Vec<PaletteItem> = filter_palette_items(cfg, PaletteTab.Customization, "fuzzy")
+    assert fz_item.len() >= 1u64
+    assert fz_item[0u64].action == PaletteAction.ToggleFuzzySearch
+}
+
+test "headless SeleneApp renders split panes, native GPU status bar, Command Palette, and History Picker" {
+    let cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
     let theme: SeleneTheme = SeleneTheme.fallback_dark()
     let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     let grid: vt.GridSize = metrics.grid_for(500.0, 600.0)
@@ -265,9 +457,14 @@ test "headless SeleneApp renders split panes, Command Palette, and History Picke
     let hist: SuggestHistory = SuggestHistory.new("")
     let _ = hist.record("git status")
 
+    let ps: PaletteState = PaletteState.open(cfg, PaletteTab.Customization)
+    let hs: HistoryPickerState = HistoryPickerState.open(hist)
+
     let app: SeleneApp = SeleneApp {
         config: move cfg,
         theme: move theme,
+        home_dir: "/tmp",
+        selene_bin: "selene",
         last_colors_raw: "",
         last_shell_raw: "",
         last_theme_check_ns: 0u64,
@@ -275,8 +472,8 @@ test "headless SeleneApp renders split panes, Command Palette, and History Picke
             Tab {
                 id: 1u64,
                 panes: [
-                    PaneSlot { id: 1u64, pane: move p1, tracker: ui.terminal.InputTracker.new(), title: "bash", cwd: "/tmp/selene", exited: false, exit_code: .None, bell_until_ns: 0u64, ghost: .Some(GhostSuggestion { row: 0u64, col: 18u64, prefix: "git ", suffix: "status" }), dismissed_prefix: "" },
-                    PaneSlot { id: 2u64, pane: move p2, tracker: ui.terminal.InputTracker.new(), title: "nvim", cwd: "/tmp/selene", exited: false, exit_code: .None, bell_until_ns: 0u64, ghost: .None, dismissed_prefix: "" },
+                    PaneSlot { id: 1u64, pane: move p1, tracker: ui.terminal.InputTracker.new(), title: "bash", cwd: "/tmp/selene", git_branch: "main", exited: false, reaped: false, exit_code: .None, bell_until_ns: 0u64, typed_buf: "git ", ghost: .Some(GhostSuggestion { row: 0u64, col: 18u64, prefix: "git ", suffix: "status", full_suffix: "status" }), dismissed_prefix: "" },
+                    PaneSlot { id: 2u64, pane: move p2, tracker: ui.terminal.InputTracker.new(), title: "nvim", cwd: "/tmp/selene", git_branch: "main", exited: false, reaped: false, exit_code: .None, bell_until_ns: 0u64, typed_buf: "", ghost: .None, dismissed_prefix: "" },
                 ],
                 splits: move splits,
                 active_pane_id: 1u64,
@@ -293,7 +490,7 @@ test "headless SeleneApp renders split panes, Command Palette, and History Picke
         metrics,
         faces: move faces,
         history: move hist,
-        overlay: SeleneOverlay.CommandPalette(PaletteState { tab: PaletteTab.Customization, query: "cat", selected: 0u64 }),
+        overlay: SeleneOverlay.CommandPalette(move ps),
         pointer_x: 0.0,
         pointer_y: 0.0,
         toast_text: "",
@@ -308,12 +505,20 @@ test "headless SeleneApp renders split panes, Command Palette, and History Picke
     }
     assert !(k1 is ui.engine.FrameKind.Idle)
 
-    app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: "git", selected: 0u64 })
+    app.overlay = SeleneOverlay.HistoryPicker(move hs)
     scene.invalidate()
     let k2: ui.engine.FrameKind = scene.step_outline_with(app, mut sh, text) { a, mut v =>
         draw_selene(a, 300u64, mut v)
     }
     assert !(k2 is ui.engine.FrameKind.Idle)
+
+    let fs: FuzzySearchState = FuzzySearchState.open(app.tabs[0u64].panes[0u64].pane.term)
+    app.overlay = SeleneOverlay.FuzzySearch(move fs)
+    scene.invalidate()
+    let k3: ui.engine.FrameKind = scene.step_outline_with(app, mut sh, text) { a, mut v =>
+        draw_selene(a, 350u64, mut v)
+    }
+    assert !(k3 is ui.engine.FrameKind.Idle)
 }
 
 test "property: hex color and Omarchy TOML parsers never trap on arbitrary ASCII input" {
@@ -330,7 +535,7 @@ test "property: hex color and Omarchy TOML parsers never trap on arbitrary ASCII
         let _ = parse_hex_color(s)
         let th: SeleneTheme = parse_omarchy_colors(s)
         let _ = parse_shell_toml_font_size(s)
-        let cfg: SeleneConfig = SeleneConfig.default()
+        let cfg: SeleneConfig = SeleneConfig.default_for(SeleneEdition.Omarchy)
         apply_selene_config_toml(mut cfg, s)
         ui.terminal.srgb_contrast_ratio(th.tab_fg, th.tab_active_bg) >= 1.0
             && cfg.font_size_pt >= MIN_FONT_SIZE_PT

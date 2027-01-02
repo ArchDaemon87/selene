@@ -6,7 +6,11 @@ priv const SELENE_USER_MONO_BOLD: u8 = ui.FACE_USER + 1u8
 priv const SELENE_USER_MONO_ITALIC: u8 = ui.FACE_USER + 2u8
 priv const SELENE_USER_MONO_BOLD_ITALIC: u8 = ui.FACE_USER + 3u8
 priv const DEFAULT_WAIT_MS: u64 = 16u64
-priv const IDLE_WAIT_MS: u64 = 250u64
+priv const IDLE_WAIT_MS: u64 = 1000u64
+priv const PTY_READ_BUF_CAP: u64 = 262_144u64
+priv const PTY_DRAIN_BUDGET_NS: u64 = 4_000_000u64
+priv const PTY_DRAIN_MAX_ROUNDS: u64 = 64u64
+priv const EXIT_POLL_INTERVAL_NS: u64 = 250_000_000u64
 
 /// Linear OS resources (PTY process + fd wakeup watcher) keyed by stable `pane_id`.
 /// Separating this from `SeleneApp` keeps `SeleneApp` pure & `Discard` for `ui.Scene` while
@@ -161,10 +165,12 @@ priv fn configure_window_fonts(mut sh: ui.Window, requested: str) -> FontFaces n
     if try_register_family(mut sh, target, it, bi) is .Some(f) {
         return move f
     }
-    if try_register_family(mut sh, DEFAULT_FONT_FAMILY, "VictorMonoNF-Italic", "VictorMonoNF-BoldItalic") is .Some(f) {
+    let (def_it, def_bi) = italic_names_for_family(DEFAULT_FONT_FAMILY)
+    if try_register_family(mut sh, DEFAULT_FONT_FAMILY, def_it, def_bi) is .Some(f) {
         return move f
     }
-    if try_register_family(mut sh, FALLBACK_FONT_FAMILY, "JetBrainsMonoNF-Italic", "JetBrainsMonoNF-BoldItalic") is .Some(f) {
+    let (fb_it, fb_bi) = italic_names_for_family(FALLBACK_FONT_FAMILY)
+    if try_register_family(mut sh, FALLBACK_FONT_FAMILY, fb_it, fb_bi) is .Some(f) {
         return move f
     }
     FontFaces {
@@ -182,32 +188,134 @@ priv fn apply_font_choice(
     mut sh: ui.Window,
     choice: str,
     now_ns: u64,
+    emit_toast: bool,
 ) needs { ui.WindowHost, std.sys.Process, pty.PtySys, std.os.Libc } {
-    app.config.font_family = choice.clone()
     let faces: FontFaces = configure_window_fonts(mut sh, choice)
     let resolved_name: str = faces.family.clone()
+    let fell_back: bool = choice != "omarchy" && resolved_name != choice
+    app.config.font_family = if choice == "omarchy" { "omarchy" } else { resolved_name.clone() }
     let m: ui.terminal.CellMetrics = measure_cell_metrics(
         sh, app.font_size_pt, faces.mono, faces.family, app.config.pad_x, app.config.pad_y,
     )
     app.apply_font_faces(move faces)
     app.apply_metrics(m, app.font_size_pt)
     resize_all_panes(mut app, ios, now_ns)
-    let msg: str = if choice == "omarchy" {
-        let s: str = "Font: Omarchy ("
-        s.push(resolved_name)
-        s.push(")")
-        s
-    } else {
-        let s: str = "Font: "
-        s.push(resolved_name)
-        s
+    if emit_toast {
+        let msg: str = if choice == "omarchy" {
+            let s: str = "Font: Omarchy ("
+            s.push(resolved_name)
+            s.push(")")
+            s
+        } else if fell_back {
+            let s: str = "Font not installed — using "
+            s.push(resolved_name)
+            s
+        } else {
+            let s: str = "Font: "
+            s.push(resolved_name)
+            s
+        }
+        app.show_toast(msg, now_ns)
     }
-    app.show_toast(msg, now_ns)
 }
 
+/// Applies live per-window opacity via Hyprland (`hyprctl eval` on Hyprland 0.57+ Lua,
+/// falling back to classic `hyprctl setprop` on older Arch Hyprland builds).
+/// Zero-cost no-op outside Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` unset).
+priv fn apply_compositor_opacity(alpha: f32) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .None {
+        return
+    }
+    let .Some(stat_txt) = read_optional_text("/proc/self/stat") else { return }
+    let .Some(pid) = parse_proc_self_pid(stat_txt) else { return }
+    let lua_expr: str = hyprland_opacity_lua(pid, alpha)
+    let eval_cmd: std.sys.Command = std.sys.Command {
+        program: "hyprctl",
+        args: ["eval", move lua_expr],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let eval_out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(eval_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    if eval_out is .Some(out) {
+        let trimmed: str = out.stdout.trim()
+        if trimmed == "ok" {
+            return
+        }
+    }
+    // Fallback for classic non-Lua Hyprland (e.g. older Vanilla Arch Hyprland releases)
+    let target: str = "pid:"
+    std.text.push_u64(mut target, pid)
+    let legacy_cmd: std.sys.Command = std.sys.Command {
+        program: "hyprctl",
+        args: ["setprop", move target, "alpha", format_opacity_value(alpha)],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let _ = try { let _ = std.sys.Process.run_status(legacy_cmd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+/// Toggles per-window compositor background blur via Hyprland (`no_blur = 0` for frosted blur,
+/// `no_blur = 1` for clear unblurred transparency). Zero-cost no-op outside Hyprland.
+priv fn apply_compositor_blur(blur: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .None {
+        return
+    }
+    let .Some(stat_txt) = read_optional_text("/proc/self/stat") else { return }
+    let .Some(pid) = parse_proc_self_pid(stat_txt) else { return }
+    let lua_expr: str = hyprland_blur_lua(pid, blur)
+    let eval_cmd: std.sys.Command = std.sys.Command {
+        program: "hyprctl",
+        args: ["eval", move lua_expr],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let eval_out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(eval_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    if eval_out is .Some(out) {
+        if out.stdout.trim() == "ok" {
+            return
+        }
+    }
+    let target: str = "pid:"
+    std.text.push_u64(mut target, pid)
+    let legacy_cmd: std.sys.Command = std.sys.Command {
+        program: "hyprctl",
+        args: ["setprop", move target, "noblur", if blur { "0" } else { "1" }],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let _ = try { let _ = std.sys.Process.run_status(legacy_cmd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+/// Triggers an immediate prompt re-render when the active pane is idle at an empty prompt.
+priv fn maybe_redraw_idle_prompt(
+    app: SeleneApp,
+    mut ios: Vec<PaneIo>,
+) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
+    if app.config.demo { return }
+    let .Some((ti, pi)) = app.active_coords() else { return }
+    if app.tabs[ti].panes[pi].exited { return }
+    if app.tabs[ti].panes[pi].typed_buf.len() > 0u64 { return }
+    if !(app.tabs[ti].panes[pi].pane.snap.screen == vt.ActiveScreen.Primary) { return }
+    if app.tabs[ti].panes[pi].pane.is_password_input() { return }
+    let pid: u64 = app.tabs[ti].panes[pi].id
+    let nl: [u8; 1] = [13u8]
+    send_raw_to_pane_id(mut ios, pid, nl)
+}
+
+/// Spawns the user's shell in a PTY with Selene's minimal native prompt bridge (unless `--vanilla`).
 priv fn spawn_pane_io(
     pane_id: u64,
     cfg: SeleneConfig,
+    home: str,
+    selene_bin: str,
     cwd: str,
     grid: vt.GridSize,
     sh: ui.Window,
@@ -215,14 +323,14 @@ priv fn spawn_pane_io(
     if cfg.demo {
         return (PaneIo.empty(pane_id), .None)
     }
-    let launch: PreparedShell = prepare_shell_launch(cfg)
+    let (prog, sh_args, extra_env) = prepare_shell_launch(cfg, home, selene_bin)
     let spawned: Option<ui.terminal.LocalSession> = try {
         .Some(ui.terminal.LocalSession.spawn_with_env(
-            launch.program,
-            launch.args.view_of(),
+            prog,
+            sh_args.view_of(),
             cwd,
             grid,
-            launch.extra_env.view_of(),
+            extra_env.view_of(),
         )?)
     } catch {
         std.sys.IoError { .. } => .None,
@@ -249,7 +357,7 @@ priv fn build_pane_slot(
     let pid: u64 = app.next_pane_id
     app.next_pane_id += 1u64
     let pane: ui.terminal.PaneState = make_pane(grid, app.config, app.theme, app.metrics, app.font_size_pt, app.faces)
-    let (io, err_msg) = spawn_pane_io(pid, app.config, cwd, grid, sh)
+    let (io, err_msg) = spawn_pane_io(pid, app.config, app.home_dir, app.selene_bin, cwd, grid, sh)
     let acts: Vec<ui.terminal.PaneAction> = []
     if app.config.demo {
         let sample: str = ui.terminal.build_demo_sample()
@@ -260,15 +368,20 @@ priv fn build_pane_slot(
         notice.push("\r\n")
         pane.feed(std.bytes.of_str(notice).view_of(), now_ns, mut acts)
     }
+    let failed: bool = err_msg is .Some(_)
+    let branch: str = if app.config.demo { "" } else { read_git_branch(cwd) }
     let slot: PaneSlot = PaneSlot {
         id: pid,
         pane: move pane,
         tracker: ui.terminal.InputTracker.new(),
         title: if app.config.demo { "Demo" } else { "" },
         cwd: cwd.clone(),
-        exited: err_msg is .Some(_),
+        git_branch: move branch,
+        exited: failed,
+        reaped: failed,
         exit_code: .None,
         bell_until_ns: 0u64,
+        typed_buf: "",
         ghost: .None,
         dismissed_prefix: "",
     }
@@ -282,7 +395,7 @@ priv fn open_new_tab(
     now_ns: u64,
     cwd_override: str,
 ) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, ui.WindowHost } {
-    let pane_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len() + 1u64)
+    let pane_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len() + 1u64, app.config.status_bar)
     let grid: vt.GridSize = app.metrics.grid_for(app.view_w, pane_h)
     let cwd: str = if cwd_override.len() > 0u64 { cwd_override.clone() } else { app.next_tab_cwd() }
     let (slot, io) = build_pane_slot(mut app, grid, cwd, sh, now_ns)
@@ -319,7 +432,7 @@ priv fn split_active_pane(
     let ti: u64 = app.active
     let target_pid: u64 = app.tabs[ti].active_pane_id
     app.tabs[ti].zoomed = false
-    let pane_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len())
+    let pane_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len(), app.config.status_bar)
     let grid: vt.GridSize = app.metrics.grid_for(app.view_w * 0.5, pane_h * 0.5)
     let cwd: str = app.next_tab_cwd()
     let (slot, io) = build_pane_slot(mut app, grid, cwd, sh, now_ns)
@@ -328,6 +441,7 @@ priv fn split_active_pane(
         app.tabs[ti].panes.push(move slot)
         ios.push(move io)
         app.tabs[ti].active_pane_id = new_pid
+        app.tabs[ti].flush_visible_snapshots()
         app.sync_pane_focus_visuals(now_ns)
         resize_all_panes(mut app, ios, now_ns)
         sync_window_title(app, sh)
@@ -363,6 +477,7 @@ priv fn close_pane_by_id(
     } else if app.tabs[tab_idx].panes.len() > 0u64 {
         app.tabs[tab_idx].active_pane_id = app.tabs[tab_idx].panes[0u64].id
     }
+    app.tabs[tab_idx].flush_visible_snapshots()
     app.sync_pane_focus_visuals(now_ns)
     resize_all_panes(mut app, ios, now_ns)
     sync_window_title(app, sh)
@@ -390,9 +505,12 @@ priv fn close_tab_at(
         app.should_quit = true
         return
     }
-    if app.active >= app.tabs.len() {
+    if idx < app.active && app.active > 0u64 {
+        app.active -= 1u64
+    } else if app.active >= app.tabs.len() {
         app.active = app.tabs.len() - 1u64
     }
+    app.tabs[app.active].flush_visible_snapshots()
     app.sync_pane_focus_visuals(now_ns)
     let has_bar: bool = tab_bar_visible(app.config.tab_bar, app.tabs.len())
     if had_bar != has_bar {
@@ -412,16 +530,33 @@ priv fn restart_active_pane(
     let pid: u64 = app.tabs[ti].panes[pi].id
     let grid: vt.GridSize = app.tabs[ti].panes[pi].pane.term.size()
     let cwd: str = app.next_tab_cwd()
-    let (next_io, err_msg) = spawn_pane_io(pid, app.config, cwd, grid, sh)
+    let (next_io, err_msg) = spawn_pane_io(pid, app.config, app.home_dir, app.selene_bin, cwd, grid, sh)
     if find_pane_io_index(ios, pid) is .Some(io_idx) {
         let old_io: PaneIo = swap_pane_io(mut ios, io_idx, move next_io)
         PaneIo.close(move old_io)
     } else {
         ios.push(move next_io)
     }
-    app.tabs[ti].panes[pi].exited = err_msg is .Some(_)
+    app.tabs[ti].panes[pi].bell_until_ns = 0u64
+    app.tabs[ti].panes[pi].typed_buf = ""
+    app.tabs[ti].panes[pi].ghost = .None
+    app.tabs[ti].panes[pi].dismissed_prefix = ""
+    app.tabs[ti].panes[pi].title = ""
+    app.tabs[ti].panes[pi].git_branch = read_git_branch(cwd)
     app.tabs[ti].panes[pi].exit_code = .None
-    app.show_toast("Shell restarted", now_ns)
+    match err_msg {
+        .Some(msg) => {
+            app.tabs[ti].panes[pi].exited = true
+            app.tabs[ti].panes[pi].reaped = true
+            app.show_toast(msg, now_ns)
+        }
+        .None => {
+            app.tabs[ti].panes[pi].exited = false
+            app.tabs[ti].panes[pi].reaped = false
+            app.show_toast("Shell restarted", now_ns)
+        }
+    }
+    sync_window_title(app, sh)
 }
 
 priv fn sync_window_title(app: SeleneApp, sh: ui.Window) needs { ui.WindowHost } {
@@ -440,7 +575,7 @@ priv fn sync_window_title(app: SeleneApp, sh: ui.Window) needs { ui.WindowHost }
 priv fn resize_all_panes(mut app: SeleneApp, ios: Vec<PaneIo>, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
     let ti: u64 = 0u64
     while ti < app.tabs.len() {
-        let (rects, _) = app.tab_layout(ti)
+        let rects: Vec<PaneRect> = app.tab_layout(ti)
         let ri: u64 = 0u64
         while ri < rects.len() {
             let r: PaneRect = rects[ri]
@@ -488,6 +623,32 @@ priv fn open_external_link(target: ui.terminal.LinkTarget) needs { std.sys.Proce
     let _ = try { let _ = std.sys.Process.run_status(cmd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
 }
 
+/// Writes `txt` to the native window clipboard AND syncs via `wl-copy` on Wayland so
+/// Copy-on-Select (triggered on pointer-release) and clipboard persistence work reliably on Hyprland.
+priv fn copy_text_to_clipboard(sh: ui.Window, txt: str) needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
+    let _ = sh.clipboard_write(txt)
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .None {
+        return
+    }
+    if txt.len() > 131_072u64 {
+        return
+    }
+    let wl_args: Vec<str> = if txt.len() == 0u64 {
+        ["--clear"]
+    } else {
+        ["--", txt.clone()]
+    }
+    let cmd: std.sys.Command = std.sys.Command {
+        program: "wl-copy",
+        args: move wl_args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let _ = try { let _ = std.sys.Process.run_status(cmd)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
 priv fn dispatch_pane_actions(
     mut app: SeleneApp,
     mut io: PaneIo,
@@ -496,8 +657,9 @@ priv fn dispatch_pane_actions(
     move actions: Vec<ui.terminal.PaneAction>,
     sh: ui.Window,
     now_ns: u64,
-) needs { pty.PtySys, std.os.Libc, ui.WindowHost, std.sys.Process } {
-    if ti >= app.tabs.len() || pi >= app.tabs[ti].panes.len() { return }
+) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, ui.WindowHost, std.sys.Process } {
+    if ti >= app.tabs.len() || pi >= app.tabs[ti].panes.len() { return false }
+    let chrome_changed: bool = false
     let i: u64 = 0u64
     while i < actions.len() {
         match actions[i] {
@@ -516,49 +678,70 @@ priv fn dispatch_pane_actions(
                 }
             }
             .CopyText(txt) => {
-                let _ = sh.clipboard_write(txt)
+                copy_text_to_clipboard(sh, txt)
+                if txt.len() > 0u64 {
+                    app.show_toast("Copied to clipboard", now_ns)
+                    chrome_changed = true
+                }
             }
             .RequestPaste => {
                 if sh.clipboard_read() is .Some(clip) {
                     let follow: Vec<ui.terminal.PaneAction> = []
                     app.tabs[ti].panes[pi].pane.handle_input(ui.terminal.PaneInput.Paste(move clip), now_ns, mut follow)
+                    app.tabs[ti].panes[pi].typed_buf = ""
+                    app.tabs[ti].panes[pi].ghost = .None
                     if follow.len() > 0u64 {
-                        dispatch_pane_actions(mut app, mut io, ti, pi, move follow, sh, now_ns)
+                        if dispatch_pane_actions(mut app, mut io, ti, pi, move follow, sh, now_ns) {
+                            chrome_changed = true
+                        }
                     }
                 }
             }
             .OpenLink(target) => open_external_link(target),
             .Bell => {
                 app.tabs[ti].panes[pi].bell_until_ns = now_ns + BELL_FLASH_NS
+                chrome_changed = true
             }
             .TitleChanged(t) => {
-                app.tabs[ti].panes[pi].title = t.clone()
-                if ti == app.active && app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id {
-                    sync_window_title(app, sh)
+                if app.tabs[ti].panes[pi].title != t {
+                    app.tabs[ti].panes[pi].title = t.clone()
+                    chrome_changed = true
+                    if ti == app.active && app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id {
+                        sync_window_title(app, sh)
+                    }
                 }
             }
             .CwdChanged(c) => {
-                app.tabs[ti].panes[pi].cwd = c.clone()
+                if app.tabs[ti].panes[pi].cwd != c {
+                    app.tabs[ti].panes[pi].cwd = c.clone()
+                    app.tabs[ti].panes[pi].git_branch = read_git_branch(c)
+                    chrome_changed = true
+                }
             }
             .OscExt(_) => {}
             .TmuxControl(_) => {}
         }
         i += 1u64
     }
+    chrome_changed
 }
 
+/// Drains one PTY with a 256 KiB buffer and 4 ms time budget (up to 16 MiB/frame burst).
+/// Returns `(got_data, chrome_or_exit_changed)`.
 priv fn drain_one_pty(
     mut app: SeleneApp,
     mut io: PaneIo,
     ti: u64,
     pi: u64,
+    is_visible: bool,
+    check_exit: bool,
     sh: ui.Window,
     now_ns: u64,
     limits: ui.terminal.KittyTransferLimits,
     mut read_buf: std.bytes.Bytes,
-) -> bool needs { pty.PtySys, std.os.Libc, ui.WindowHost, std.sys.Process, ui.terminal.KittyTransferSys } {
-    let any_changed: bool = false
+) -> (bool, bool) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, ui.WindowHost, std.sys.Process, std.sys.Clock, ui.terminal.KittyTransferSys } {
     let got_data: bool = false
+    let chrome_changed: bool = false
     let eof_hit: bool = false
     let pending_acts: Vec<ui.terminal.PaneAction> = []
     match std.mem.replace(mut io.session, .None) {
@@ -566,8 +749,9 @@ priv fn drain_one_pty(
             if s.has_pending_tx() {
                 let _ = try { let _ = s.flush_tx()?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
             }
+            let deadline_ns: u64 = now_ns + PTY_DRAIN_BUDGET_NS
             let rounds: u64 = 0u64
-            while rounds < 16u64 {
+            while rounds < PTY_DRAIN_MAX_ROUNDS {
                 read_buf.clear()
                 let polled: ui.terminal.PollRead = try { s.poll_read(mut read_buf)? } catch {
                     std.sys.IoError { .. } => ui.terminal.PollRead.Eof,
@@ -577,7 +761,6 @@ priv fn drain_one_pty(
                         if n > 0u64 {
                             app.tabs[ti].panes[pi].pane.feed_local_deferred(read_buf.view_of(), now_ns, limits, mut pending_acts)
                             got_data = true
-                            any_changed = true
                         } else {
                             break
                         }
@@ -589,19 +772,29 @@ priv fn drain_one_pty(
                     }
                 }
                 rounds += 1u64
+                if rounds >= 4u64 && std.sys.Clock.now() >= deadline_ns {
+                    break
+                }
             }
-            let is_pw: bool = s.line_mode().is_password_prompt()
-            if app.tabs[ti].panes[pi].pane.is_password_input() != is_pw {
-                app.tabs[ti].panes[pi].pane.set_password_input(is_pw)
+            if got_data || check_exit {
+                let is_pw: bool = s.line_mode().is_password_prompt()
+                if app.tabs[ti].panes[pi].pane.is_password_input() != is_pw {
+                    app.tabs[ti].panes[pi].pane.set_password_input(is_pw)
+                    if is_pw {
+                        app.tabs[ti].panes[pi].typed_buf = ""
+                        app.tabs[ti].panes[pi].ghost = .None
+                    }
+                }
             }
-            if !app.tabs[ti].panes[pi].exited {
+            if !app.tabs[ti].panes[pi].reaped && (eof_hit || check_exit) {
                 if s.try_wait() is .Some(status) {
                     app.tabs[ti].panes[pi].exited = true
+                    app.tabs[ti].panes[pi].reaped = true
                     app.tabs[ti].panes[pi].exit_code = status.code()
-                    any_changed = true
-                } else if eof_hit {
+                    chrome_changed = true
+                } else if eof_hit && !app.tabs[ti].panes[pi].exited {
                     app.tabs[ti].panes[pi].exited = true
-                    any_changed = true
+                    chrome_changed = true
                 }
             }
             close_opt_session(std.mem.replace(mut io.session, .Some(move s)))
@@ -609,48 +802,53 @@ priv fn drain_one_pty(
         .None => {}
     }
     if pending_acts.len() > 0u64 {
-        dispatch_pane_actions(mut app, mut io, ti, pi, move pending_acts, sh, now_ns)
+        if dispatch_pane_actions(mut app, mut io, ti, pi, move pending_acts, sh, now_ns) {
+            chrome_changed = true
+        }
     }
-    if got_data {
+    if got_data && is_visible {
         app.tabs[ti].panes[pi].pane.flush_snapshot()
     }
     if io.wake is .Some(w) {
         let _ = w.rearm()
     }
-    any_changed
+    (got_data, chrome_changed)
 }
 
+/// Drains all live PTYs and returns `(active_pane_changed, visible_or_chrome_changed)`.
 priv fn drain_all_ptys(
     mut app: SeleneApp,
     mut ios: Vec<PaneIo>,
+    check_exit: bool,
     sh: ui.Window,
     now_ns: u64,
     limits: ui.terminal.KittyTransferLimits,
     mut read_buf: std.bytes.Bytes,
-) -> bool needs { pty.PtySys, std.os.Libc, ui.WindowHost, std.sys.Process, ui.terminal.KittyTransferSys } {
-    let any_changed: bool = false
+) -> (bool, bool) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, ui.WindowHost, std.sys.Process, std.sys.Clock, ui.terminal.KittyTransferSys } {
+    let active_changed: bool = false
+    let visible_changed: bool = false
+    let bar_shown: bool = tab_bar_visible(app.config.tab_bar, app.tabs.len())
     let i: u64 = 0u64
     while i < ios.len() {
         let pid: u64 = ios[i].pane_id
         if app.find_pane(pid) is .Some((ti, pi)) {
+            let is_active_tab: bool = ti == app.active
+            let is_active_pane: bool = is_active_tab && (pid == app.tabs[ti].active_pane_id)
+            let is_visible: bool = is_active_tab && (!app.tabs[ti].zoomed || is_active_pane)
             let io: PaneIo = swap_pane_io(mut ios, i, PaneIo.empty(pid))
-            if drain_one_pty(mut app, mut io, ti, pi, sh, now_ns, limits, mut read_buf) {
-                any_changed = true
-            }
+            let (got_data, chrome_changed) = drain_one_pty(mut app, mut io, ti, pi, is_visible, check_exit, sh, now_ns, limits, mut read_buf)
             let empty_back: PaneIo = swap_pane_io(mut ios, i, move io)
             PaneIo.close(move empty_back)
+            if is_active_pane && (got_data || chrome_changed) {
+                active_changed = true
+            }
+            if (is_visible && (got_data || chrome_changed)) || (bar_shown && chrome_changed) {
+                visible_changed = true
+            }
         }
         i += 1u64
     }
-    any_changed
-}
-
-priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
-    if path.len() == 0u64 { return .None }
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
+    (active_changed, visible_changed)
 }
 
 priv fn reload_omarchy_live(
@@ -660,10 +858,18 @@ priv fn reload_omarchy_live(
     now_ns: u64,
     force_toast: bool,
 ) -> bool needs { std.sys.Fs, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if !(app.config.edition == SeleneEdition.Omarchy) {
+        return false
+    }
     let changed: bool = false
     if app.config.color_theme == "omarchy" && app.config.colors_toml_path.len() > 0u64 {
-        let (next_theme, raw_colors) = load_omarchy_theme(app.config.colors_toml_path)
+        let raw_colors: str = read_optional_text(app.config.colors_toml_path) ?? ""
         if raw_colors != app.last_colors_raw || force_toast {
+            let next_theme: SeleneTheme = if raw_colors.len() > 0u64 {
+                parse_omarchy_colors(raw_colors)
+            } else {
+                SeleneTheme.fallback_dark()
+            }
             let kind_changed: bool = next_theme.kind != app.theme.kind
             app.last_colors_raw = move raw_colors
             app.apply_theme(move next_theme)
@@ -673,10 +879,9 @@ priv fn reload_omarchy_live(
             changed = true
         }
     }
-    if !app.config.vanilla {
+    if !app.config.vanilla && app.config.color_theme == "omarchy" {
         if read_optional_text(app.config.shell_toml_path) is .Some(raw_shell) {
             if raw_shell != app.last_shell_raw {
-                app.last_shell_raw = raw_shell.clone()
                 if parse_shell_toml_font_size(raw_shell) is .Some(sz) {
                     if sz != app.base_font_size_pt {
                         app.base_font_size_pt = sz
@@ -688,6 +893,7 @@ priv fn reload_omarchy_live(
                         changed = true
                     }
                 }
+                app.last_shell_raw = move raw_shell
             }
         }
     }
@@ -695,6 +901,56 @@ priv fn reload_omarchy_live(
         app.show_toast("Omarchy theme synced", now_ns)
     }
     changed
+}
+
+priv fn reload_omarchy_all(
+    mut app: SeleneApp,
+    ios: Vec<PaneIo>,
+    mut sh: ui.Window,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    if !(app.config.edition == SeleneEdition.Omarchy) {
+        return
+    }
+    app.config.vanilla = false
+    app.config.color_theme = "omarchy"
+    let _ = reload_omarchy_live(mut app, ios, mut sh, now_ns, false)
+    apply_font_choice(mut app, ios, mut sh, "omarchy", now_ns, false)
+    app.show_toast("Omarchy theme & font synced", now_ns)
+}
+
+priv fn cycle_tab_bar_mode(
+    mut app: SeleneApp,
+    ios: Vec<PaneIo>,
+    now_ns: u64,
+) needs { pty.PtySys, std.os.Libc } {
+    app.config.tab_bar = match app.config.tab_bar {
+        .Auto => TabBarMode.Always,
+        .Always => TabBarMode.Never,
+        .Never => TabBarMode.Auto,
+    }
+    resize_all_panes(mut app, ios, now_ns)
+    let label: str = match app.config.tab_bar {
+        .Auto => "Tab bar: auto",
+        .Always => "Tab bar: always",
+        .Never => "Tab bar: never",
+    }
+    app.show_toast(label, now_ns)
+}
+
+priv fn toggle_active_pane_zoom(
+    mut app: SeleneApp,
+    ios: Vec<PaneIo>,
+    now_ns: u64,
+) needs { pty.PtySys, std.os.Libc } {
+    if app.active < app.tabs.len() && app.tabs[app.active].panes.len() > 1u64 {
+        app.tabs[app.active].zoomed = !app.tabs[app.active].zoomed
+        if !app.tabs[app.active].zoomed {
+            app.tabs[app.active].flush_visible_snapshots()
+        }
+        app.sync_pane_focus_visuals(now_ns)
+        resize_all_panes(mut app, ios, now_ns)
+    }
 }
 
 priv fn apply_zoom(
@@ -754,17 +1010,6 @@ priv fn apply_color_theme_preset(
     app.show_toast(msg, now_ns)
 }
 
-priv fn trigger_live_prompt_redraw(
-    app: SeleneApp,
-    mut ios: Vec<PaneIo>,
-) needs { pty.PtySys, std.os.Libc, ui.WindowHost } {
-    if app.active_coords() is .Some((ti, pi)) {
-        if is_at_empty_prompt(app.tabs[ti].panes[pi].pane) {
-            send_raw_to_pane_id(mut ios, app.tabs[ti].panes[pi].id, [13u8])
-        }
-    }
-}
-
 priv fn execute_palette_action(
     mut app: SeleneApp,
     mut ios: Vec<PaneIo>,
@@ -776,15 +1021,17 @@ priv fn execute_palette_action(
         .ToggleVanilla => {
             let next: bool = !app.config.vanilla
             apply_vanilla_mode(mut app.config, next)
-            let _ = write_live_prompt_theme(app.config.prompt_theme)
+            write_prompt_theme_file(app.home_dir, app.config.prompt_theme)
             let (next_th, raw) = resolve_color_theme(app.config.color_theme, app.config.colors_toml_path)
             app.last_colors_raw = move raw
             let kind: ui.terminal.ThemeKind = next_th.kind
             app.apply_theme(move next_th)
             let _ = sh.set_theme(theme_kind_to_ui(kind))
             app.apply_live_pane_prefs(now_ns)
-            trigger_live_prompt_redraw(app, mut ios)
-            app.show_toast(if next { "Vanilla mode ON (clean terminal)" } else { "Vanilla mode OFF (Selene + Omarchy)" }, now_ns)
+            apply_compositor_opacity(app.config.bg_alpha)
+            resize_all_panes(mut app, ios, now_ns)
+            maybe_redraw_idle_prompt(app, mut ios)
+            app.show_toast(if next { "Vanilla mode ON (clean terminal)" } else { "Vanilla mode OFF (Selene defaults)" }, now_ns)
         }
         .SaveDefaultConfig => {
             app.config.font_size_pt = app.font_size_pt
@@ -794,21 +1041,31 @@ priv fn execute_palette_action(
                 app.show_toast("Could not write ~/.config/selene/config.toml", now_ns)
             }
         }
-        .SetFont(name) => apply_font_choice(mut app, ios, mut sh, name, now_ns),
-        .SetColorTheme(name) => apply_color_theme_preset(mut app, mut sh, name, now_ns),
-        .SetPromptTheme(name) => {
-            app.config.prompt_theme = name.clone()
-            app.config.shell_integration = true
-            if name != "vanilla" { app.config.vanilla = false }
-            let _ = write_live_prompt_theme(name)
-            trigger_live_prompt_redraw(app, mut ios)
+        .SetPromptTheme(style) => {
+            let clean: str = normalize_prompt_theme(style)
+            app.config.prompt_theme = clean.clone()
+            if clean != "vanilla" { app.config.vanilla = false }
+            write_prompt_theme_file(app.home_dir, clean)
+            maybe_redraw_idle_prompt(app, mut ios)
             let msg: str = "Prompt: "
-            msg.push(name)
+            msg.push(clean)
             app.show_toast(msg, now_ns)
         }
+        .SetFont(name) => apply_font_choice(mut app, ios, mut sh, name, now_ns, true),
+        .SetColorTheme(name) => apply_color_theme_preset(mut app, mut sh, name, now_ns),
         .ToggleAutosuggestions => {
-            app.config.zsh_autosuggestions = !app.config.zsh_autosuggestions
-            app.show_toast(if app.config.zsh_autosuggestions { "Autosuggestions ON" } else { "Autosuggestions OFF" }, now_ns)
+            app.config.autosuggestions = !app.config.autosuggestions
+            app.show_toast(if app.config.autosuggestions { "Autosuggestions ON" } else { "Autosuggestions OFF" }, now_ns)
+        }
+        .ToggleFuzzySearch => {
+            app.config.fuzzy_search = !app.config.fuzzy_search
+            app.show_toast(if app.config.fuzzy_search { "Fuzzy Scrollback Search ON (Ctrl+Shift+F)" } else { "Fuzzy Search OFF (standard exact Find)" }, now_ns)
+        }
+        .ToggleStatusBar => {
+            app.config.status_bar = !app.config.status_bar
+            if app.config.status_bar { app.config.vanilla = false }
+            resize_all_panes(mut app, ios, now_ns)
+            app.show_toast(if app.config.status_bar { "Status bar ON" } else { "Status bar OFF" }, now_ns)
         }
         .CycleCursorStyle => {
             app.config.cursor_style = match app.config.cursor_style {
@@ -829,13 +1086,19 @@ priv fn execute_palette_action(
         .CycleOpacity => {
             app.config.bg_alpha = if app.config.bg_alpha > 0.96 { 0.92 }
                 else if app.config.bg_alpha > 0.88 { 0.85 }
+                else if app.config.bg_alpha > 0.79 { 0.75 }
                 else { 1.0 }
-            app.apply_live_pane_prefs(now_ns)
+            apply_compositor_opacity(app.config.bg_alpha)
             let pct: u64 = (app.config.bg_alpha * 100.0 + 0.5).to_u64()
             let msg: str = "Opacity "
             std.text.push_u64(mut msg, pct)
             msg.push("%")
             app.show_toast(msg, now_ns)
+        }
+        .ToggleBackgroundBlur => {
+            app.config.bg_blur = !app.config.bg_blur
+            apply_compositor_blur(app.config.bg_blur)
+            app.show_toast(if app.config.bg_blur { "Background: Blurred (frosted)" } else { "Background: Clear (no blur)" }, now_ns)
         }
         .ToggleUnfocusedDim => {
             app.config.unfocused_dim = !app.config.unfocused_dim
@@ -847,14 +1110,7 @@ priv fn execute_palette_action(
             app.apply_live_pane_prefs(now_ns)
             app.show_toast(if app.config.copy_on_select { "Copy on select ON" } else { "Copy on select OFF" }, now_ns)
         }
-        .CycleTabBar => {
-            app.config.tab_bar = match app.config.tab_bar {
-                .Auto => TabBarMode.Always,
-                .Always => TabBarMode.Never,
-                .Never => TabBarMode.Auto,
-            }
-            resize_all_panes(mut app, ios, now_ns)
-        }
+        .CycleTabBar => cycle_tab_bar_mode(mut app, ios, now_ns),
         .SplitRight => split_active_pane(mut app, mut ios, SplitDir.Horizontal, sh, now_ns),
         .SplitDown => split_active_pane(mut app, mut ios, SplitDir.Vertical, sh, now_ns),
         .ClosePane => {
@@ -862,147 +1118,21 @@ priv fn execute_palette_action(
                 close_pane_by_id(mut app, mut ios, app.active, app.tabs[app.active].active_pane_id, mut sh, now_ns)
             }
         }
-        .ToggleZoom => {
-            if app.active < app.tabs.len() && app.tabs[app.active].panes.len() > 1u64 {
-                app.tabs[app.active].zoomed = !app.tabs[app.active].zoomed
-                app.sync_pane_focus_visuals(now_ns)
-                resize_all_panes(mut app, ios, now_ns)
-            }
-        }
+        .ToggleZoom => toggle_active_pane_zoom(mut app, ios, now_ns),
         .NewTab => open_new_tab(mut app, mut ios, sh, now_ns, ""),
         .CloseTab => close_tab_at(mut app, mut ios, app.active, mut sh, now_ns),
         .OpenHistory => {
-            app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: "", selected: 0u64 })
+            app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState.open(app.history))
+        }
+        .OpenFuzzySearch => {
+            if app.active_coords() is .Some((ti, pi)) {
+                app.overlay = SeleneOverlay.FuzzySearch(FuzzySearchState.open(app.tabs[ti].panes[pi].pane.term))
+            }
         }
         .ZoomIn => apply_zoom(mut app, ios, sh, app.font_size_pt + 1.0, now_ns),
         .ZoomOut => apply_zoom(mut app, ios, sh, app.font_size_pt - 1.0, now_ns),
         .ZoomReset => apply_zoom(mut app, ios, sh, app.base_font_size_pt, now_ns),
-        .ReloadOmarchy => {
-            app.config.color_theme = "omarchy"
-            let _ = reload_omarchy_live(mut app, ios, mut sh, now_ns, true)
-            if app.config.font_family == "omarchy" {
-                apply_font_choice(mut app, ios, mut sh, "omarchy", now_ns)
-            }
-        }
-    }
-}
-
-priv fn handle_modal_overlay_event(
-    mut app: SeleneApp,
-    mut ios: Vec<PaneIo>,
-    ev: ui.engine.HostEvent,
-    mut sh: ui.Window,
-    now_ns: u64,
-) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if ev.kind == ui.engine.EV_TEXT {
-        if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
-            let ch: str = std.text.from_scalar(ev.b.to_u32())
-            match app.overlay {
-                .CommandPalette(ps) => {
-                    let q: str = ps.query.clone()
-                    q.push(ch)
-                    app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: ps.tab, query: move q, selected: 0u64 })
-                    return true
-                }
-                .HistoryPicker(hs) => {
-                    let q: str = hs.query.clone()
-                    q.push(ch)
-                    app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: move q, selected: 0u64 })
-                    return true
-                }
-                .None => {}
-            }
-        }
-        return false
-    }
-    if ev.kind != ui.engine.EV_KEY { return false }
-    if ev.a == ui.engine.HOST_KEY_ESCAPE {
-        app.overlay = SeleneOverlay.None
-        return true
-    }
-    if ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == 8i32 {
-        match app.overlay {
-            .CommandPalette(ps) => {
-                app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: ps.tab, query: without_last_char(ps.query), selected: 0u64 })
-                return true
-            }
-            .HistoryPicker(hs) => {
-                app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: without_last_char(hs.query), selected: 0u64 })
-                return true
-            }
-            .None => {}
-        }
-    }
-    match app.overlay {
-        .CommandPalette(ps) => {
-            if ev.a == ui.engine.HOST_KEY_TAB {
-                let next_tab: PaletteTab = match ps.tab {
-                    .Customization => PaletteTab.Actions,
-                    .Actions => PaletteTab.Customization,
-                }
-                app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: next_tab, query: ps.query.clone(), selected: 0u64 })
-                return true
-            }
-            let items: Vec<PaletteItem> = filter_palette_items(app.config, ps.tab, ps.query)
-            let count: u64 = items.len()
-            if ev.a == ui.engine.HOST_KEY_DOWN {
-                let next: u64 = if count == 0u64 { 0u64 } else { (ps.selected + 1u64) % count }
-                app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: ps.tab, query: ps.query.clone(), selected: next })
-                return true
-            }
-            if ev.a == ui.engine.HOST_KEY_UP {
-                let next: u64 = if count == 0u64 { 0u64 } else if ps.selected == 0u64 { count - 1u64 } else { ps.selected - 1u64 }
-                app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: ps.tab, query: ps.query.clone(), selected: next })
-                return true
-            }
-            if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 {
-                if count > 0u64 {
-                    let sel: u64 = if ps.selected >= count { count - 1u64 } else { ps.selected }
-                    let act: PaletteAction = clone_palette_action(items[sel].action)
-                    app.overlay = SeleneOverlay.None
-                    execute_palette_action(mut app, mut ios, act, mut sh, now_ns)
-                } else {
-                    app.overlay = SeleneOverlay.None
-                }
-                return true
-            }
-            false
-        }
-        .HistoryPicker(hs) => {
-            let entries: Vec<str> = filter_history_entries(app.history, hs.query, 40u64)
-            let count: u64 = entries.len()
-            if ev.a == ui.engine.HOST_KEY_DOWN {
-                let next: u64 = if count == 0u64 { 0u64 } else { (hs.selected + 1u64) % count }
-                app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: hs.query.clone(), selected: next })
-                return true
-            }
-            if ev.a == ui.engine.HOST_KEY_UP {
-                let next: u64 = if count == 0u64 { 0u64 } else if hs.selected == 0u64 { count - 1u64 } else { hs.selected - 1u64 }
-                app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: hs.query.clone(), selected: next })
-                return true
-            }
-            if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 || ev.a == ui.engine.HOST_KEY_TAB {
-                let run_now: bool = ev.a != ui.engine.HOST_KEY_TAB
-                let hs_sel: u64 = hs.selected
-                app.overlay = SeleneOverlay.None
-                if count > 0u64 {
-                    let sel: u64 = if hs_sel >= count { count - 1u64 } else { hs_sel }
-                    let chosen: str = entries[sel].clone()
-                    if app.active < app.tabs.len() {
-                        let pid: u64 = app.tabs[app.active].active_pane_id
-                        let payload: str = chosen.clone()
-                        if run_now {
-                            app.history.record_and_persist(chosen)
-                            payload.push("\r")
-                        }
-                        send_raw_to_pane_id(mut ios, pid, std.bytes.of_str(payload).view_of())
-                    }
-                }
-                return true
-            }
-            false
-        }
-        .None => false,
+        .ReloadOmarchy => reload_omarchy_all(mut app, ios, mut sh, now_ns),
     }
 }
 
@@ -1020,6 +1150,299 @@ priv fn read_ime_text(sh: ui.Window, kind: u32) -> Option<str> needs { ui.Window
     try { .Some(std.text.from_utf8_slice(buf[0u64..take])?) } catch { std.Malformed { .. } => .None }
 }
 
+priv fn append_overlay_query(mut app: SeleneApp, text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    match app.overlay {
+        .CommandPalette(ps) => {
+            let q: str = ps.query.clone()
+            q.push(text)
+            let next: PaletteState = PaletteState { tab: ps.tab, query: move q, selected: 0u64, items: [] }
+            next.refresh(app.config)
+            app.overlay = SeleneOverlay.CommandPalette(move next)
+            true
+        }
+        .HistoryPicker(hs) => {
+            let q: str = hs.query.clone()
+            q.push(text)
+            let next: HistoryPickerState = HistoryPickerState { query: move q, selected: 0u64, matches: [] }
+            next.refresh(app.history)
+            app.overlay = SeleneOverlay.HistoryPicker(move next)
+            true
+        }
+        .FuzzySearch(_) => {
+            let moved: SeleneOverlay = std.mem.replace(mut app.overlay, SeleneOverlay.None)
+            match move moved {
+                .FuzzySearch(state) => {
+                    let s: FuzzySearchState = move state
+                    s.query.push(text)
+                    s.selected = 0u64
+                    s.refresh()
+                    app.overlay = SeleneOverlay.FuzzySearch(move s)
+                }
+                _ => {}
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn step_overlay_selection(mut app: SeleneApp, delta_down: bool) -> bool {
+    match app.overlay {
+        .CommandPalette(ps) => {
+            let count: u64 = ps.items.len()
+            if count == 0u64 { return false }
+            let next_sel: u64 = if delta_down {
+                (ps.selected + 1u64) % count
+            } else if ps.selected == 0u64 {
+                count - 1u64
+            } else {
+                ps.selected - 1u64
+            }
+            if next_sel == ps.selected { return false }
+            let moved: SeleneOverlay = std.mem.replace(mut app.overlay, SeleneOverlay.None)
+            match move moved {
+                .CommandPalette(state) => {
+                    let s: PaletteState = move state
+                    s.selected = next_sel
+                    app.overlay = SeleneOverlay.CommandPalette(move s)
+                }
+                _ => {}
+            }
+            true
+        }
+        .HistoryPicker(hs) => {
+            let count: u64 = hs.matches.len()
+            if count == 0u64 { return false }
+            let next_sel: u64 = if delta_down {
+                (hs.selected + 1u64) % count
+            } else if hs.selected == 0u64 {
+                count - 1u64
+            } else {
+                hs.selected - 1u64
+            }
+            if next_sel == hs.selected { return false }
+            let moved: SeleneOverlay = std.mem.replace(mut app.overlay, SeleneOverlay.None)
+            match move moved {
+                .HistoryPicker(state) => {
+                    let s: HistoryPickerState = move state
+                    s.selected = next_sel
+                    app.overlay = SeleneOverlay.HistoryPicker(move s)
+                }
+                _ => {}
+            }
+            true
+        }
+        .FuzzySearch(fs) => {
+            let count: u64 = fs.matches.len()
+            if count == 0u64 { return false }
+            let next_sel: u64 = if delta_down {
+                (fs.selected + 1u64) % count
+            } else if fs.selected == 0u64 {
+                count - 1u64
+            } else {
+                fs.selected - 1u64
+            }
+            if next_sel == fs.selected { return false }
+            let moved: SeleneOverlay = std.mem.replace(mut app.overlay, SeleneOverlay.None)
+            match move moved {
+                .FuzzySearch(state) => {
+                    let s: FuzzySearchState = move state
+                    s.selected = next_sel
+                    app.overlay = SeleneOverlay.FuzzySearch(move s)
+                }
+                _ => {}
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn handle_modal_overlay_event(
+    mut app: SeleneApp,
+    mut ios: Vec<PaneIo>,
+    ev: ui.engine.HostEvent,
+    mut sh: ui.Window,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if ev.kind == ui.engine.EV_TEXT {
+        // On Customization tab, Space toggles settings via EV_KEY rather than typing into filter query
+        if ev.b == 32i32 {
+            if app.overlay is SeleneOverlay.CommandPalette(PaletteState { tab: PaletteTab.Customization, .. }) {
+                return false
+            }
+        }
+        if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
+            return append_overlay_query(mut app, std.text.from_scalar(ev.b.to_u32()))
+        }
+        return false
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        if read_ime_text(sh, ev.kind) is .Some(txt) {
+            return append_overlay_query(mut app, txt)
+        }
+        return false
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        if ev.b != 0i32 {
+            return step_overlay_selection(mut app, ev.b < 0i32)
+        }
+        return false
+    }
+    if ev.kind != ui.engine.EV_KEY { return false }
+    if ev.a == ui.engine.HOST_KEY_ESCAPE {
+        app.overlay = SeleneOverlay.None
+        return true
+    }
+    if ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == 8i32 {
+        match app.overlay {
+            .CommandPalette(ps) => {
+                let next: PaletteState = PaletteState { tab: ps.tab, query: without_last_char(ps.query), selected: 0u64, items: [] }
+                next.refresh(app.config)
+                app.overlay = SeleneOverlay.CommandPalette(move next)
+                return true
+            }
+            .HistoryPicker(hs) => {
+                let next: HistoryPickerState = HistoryPickerState { query: without_last_char(hs.query), selected: 0u64, matches: [] }
+                next.refresh(app.history)
+                app.overlay = SeleneOverlay.HistoryPicker(move next)
+                return true
+            }
+            .FuzzySearch(_) => {
+                let moved: SeleneOverlay = std.mem.replace(mut app.overlay, SeleneOverlay.None)
+                match move moved {
+                    .FuzzySearch(state) => {
+                        let s: FuzzySearchState = move state
+                        s.query = without_last_char(s.query)
+                        s.selected = 0u64
+                        s.refresh()
+                        app.overlay = SeleneOverlay.FuzzySearch(move s)
+                    }
+                    _ => {}
+                }
+                return true
+            }
+            .None => {}
+        }
+    }
+    if ev.a == ui.engine.HOST_KEY_DOWN {
+        return step_overlay_selection(mut app, true)
+    }
+    if ev.a == ui.engine.HOST_KEY_UP {
+        return step_overlay_selection(mut app, false)
+    }
+    match app.overlay {
+        .CommandPalette(ps) => {
+            if ev.a == ui.engine.HOST_KEY_TAB {
+                let next_tab: PaletteTab = match ps.tab {
+                    .Customization => PaletteTab.Actions,
+                    .Actions => PaletteTab.Customization,
+                }
+                let next: PaletteState = PaletteState { tab: next_tab, query: ps.query.clone(), selected: 0u64, items: [] }
+                next.refresh(app.config)
+                app.overlay = SeleneOverlay.CommandPalette(move next)
+                return true
+            }
+            if ps.tab == PaletteTab.Customization && ev.a == 32i32 {
+                let count: u64 = ps.items.len()
+                if count > 0u64 {
+                    let sel: u64 = if ps.selected >= count { count - 1u64 } else { ps.selected }
+                    let act: PaletteAction = clone_palette_action(ps.items[sel].action)
+                    let keep_query: str = ps.query.clone()
+                    execute_palette_action(mut app, mut ios, act, mut sh, now_ns)
+                    let refreshed: PaletteState = PaletteState { tab: PaletteTab.Customization, query: move keep_query, selected: sel, items: [] }
+                    refreshed.refresh(app.config)
+                    app.overlay = SeleneOverlay.CommandPalette(move refreshed)
+                    return true
+                }
+                return false
+            }
+            if ps.tab == PaletteTab.Actions && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32) {
+                let count: u64 = ps.items.len()
+                if count > 0u64 {
+                    let sel: u64 = if ps.selected >= count { count - 1u64 } else { ps.selected }
+                    let act: PaletteAction = clone_palette_action(ps.items[sel].action)
+                    app.overlay = SeleneOverlay.None
+                    execute_palette_action(mut app, mut ios, act, mut sh, now_ns)
+                } else {
+                    app.overlay = SeleneOverlay.None
+                }
+                return true
+            }
+            false
+        }
+        .HistoryPicker(hs) => {
+            if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 || ev.a == ui.engine.HOST_KEY_TAB {
+                let run_now: bool = ev.a != ui.engine.HOST_KEY_TAB
+                let count: u64 = hs.matches.len()
+                let hs_sel: u64 = hs.selected
+                let chosen: str = if count > 0u64 {
+                    let sel: u64 = if hs_sel >= count { count - 1u64 } else { hs_sel }
+                    hs.matches[sel].clone()
+                } else {
+                    ""
+                }
+                app.overlay = SeleneOverlay.None
+                if chosen.len() > 0u64 {
+                    if app.active_coords() is .Some((ti, pi)) {
+                        if !app.tabs[ti].panes[pi].exited {
+                            let pid: u64 = app.tabs[ti].panes[pi].id
+                            if run_now {
+                                if !app.config.demo {
+                                    app.history.record_and_persist(chosen)
+                                }
+                                app.tabs[ti].panes[pi].typed_buf = ""
+                                chosen.push("\r")
+                            } else {
+                                app.tabs[ti].panes[pi].typed_buf.push(chosen)
+                            }
+                            app.tabs[ti].panes[pi].ghost = .None
+                            send_raw_to_pane_id(mut ios, pid, std.bytes.of_str(chosen).view_of())
+                        }
+                    }
+                }
+                return true
+            }
+            false
+        }
+        .FuzzySearch(fs) => {
+            if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 || ev.a == ui.engine.HOST_KEY_TAB {
+                let copy_only: bool = ev.a == ui.engine.HOST_KEY_TAB
+                let count: u64 = fs.matches.len()
+                let chosen: Option<(u64, str)> = if count > 0u64 {
+                    let sel: u64 = if fs.selected >= count { count - 1u64 } else { fs.selected }
+                    .Some((fs.matches[sel].abs_row, fs.matches[sel].text.clone()))
+                } else {
+                    .None
+                }
+                app.overlay = SeleneOverlay.None
+                if chosen is .Some((target_row, line_txt)) {
+                    if copy_only {
+                        copy_text_to_clipboard(sh, line_txt)
+                        app.show_toast("Copied line to clipboard", now_ns)
+                    } else if app.active_coords() is .Some((ti, pi)) {
+                        scroll_pane_to_abs_row(mut app.tabs[ti].panes[pi].pane, target_row)
+                    }
+                }
+                return true
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn can_track_typed_input(pane: ui.terminal.PaneState, exited: bool, overlay_open: bool) -> bool {
+    !exited
+        && !overlay_open
+        && (pane.snap.screen == vt.ActiveScreen.Primary)
+        && pane.term.viewport_offset() == 0u64
+        && !pane.is_password_input()
+}
+
+/// Processes one host event. Returns `(visual_changed, ghost_maybe_changed)` so pure keystrokes
+/// never present a stale pre-echo swapchain frame ahead of the PTY echo.
 priv fn handle_host_event(
     mut app: SeleneApp,
     mut ios: Vec<PaneIo>,
@@ -1027,59 +1450,90 @@ priv fn handle_host_event(
     mut sh: ui.Window,
     mut scene: ui.Scene<u8>,
     now_ns: u64,
-) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (bool, bool) needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if ev.kind == ui.engine.EV_QUIT {
         app.should_quit = true
-        return true
+        return (true, false)
     }
     if ev.kind == ui.engine.EV_RESIZE {
         let w: f32 = ui.nonneg_f32(ev.a.to_f32() / 16.0)
         let h: f32 = ui.nonneg_f32(ev.b.to_f32() / 16.0)
+        let cur_scale: f32 = sh.ui_scale()
+        let scale_changed: bool = std.f32.is_finite(cur_scale) && cur_scale > 0.0 && cur_scale != app.metrics.scale_factor
+        if scale_changed {
+            let m: ui.terminal.CellMetrics = measure_cell_metrics(
+                sh, app.font_size_pt, app.faces.mono, app.faces.family, app.config.pad_x, app.config.pad_y,
+            )
+            app.apply_metrics(m, app.font_size_pt)
+        }
         if w > 0.0 && h > 0.0 {
             app.view_w = w
             app.view_h = h
             scene.slab.v.vw = w
             scene.slab.v.vh = h
             resize_all_panes(mut app, ios, now_ns)
-            return true
+            return (true, true)
         }
-        return false
+        if scale_changed {
+            resize_all_panes(mut app, ios, now_ns)
+            return (true, true)
+        }
+        return (false, false)
     }
     if ev.kind == ui.engine.EV_MOVE {
         app.pointer_x = ev.a.to_f32() / 16.0
         app.pointer_y = ev.b.to_f32() / 16.0
     }
     if !(app.overlay is SeleneOverlay.None) {
-        return handle_modal_overlay_event(mut app, mut ios, ev, mut sh, now_ns)
+        let handled: bool = handle_modal_overlay_event(mut app, mut ios, ev, mut sh, now_ns)
+        return (handled, handled && (app.overlay is SeleneOverlay.None))
     }
+
+    let bar_h: f32 = tab_bar_height(app.config.tab_bar, app.tabs.len())
+    let status_h: f32 = status_bar_height(app.config.status_bar)
+    let status_top: f32 = app.view_h - status_h
+    let cached_rects: Vec<PaneRect> = []
+    let have_rects: bool = false
 
     if ev.kind == ui.engine.EV_DOWN {
         let x: f32 = ev.a.to_f32() / 16.0
         let y: f32 = ev.b.to_f32() / 16.0
         app.pointer_x = x
         app.pointer_y = y
-        match hit_test_tab_bar(x, y, app.view_w, app.config.tab_bar, app.tabs.len()) {
-            .SelectTab(idx) => {
-                if app.focus_tab(idx, now_ns) {
-                    sync_window_title(app, sh)
-                    return true
+        // Consume clicks inside the top tab bar
+        if bar_h > 0.0 && y >= 0.0 && y < bar_h {
+            match hit_test_tab_bar(x, y, app.view_w, app.config.tab_bar, app.tabs.len()) {
+                .SelectTab(idx) => {
+                    if app.focus_tab(idx, now_ns) {
+                        sync_window_title(app, sh)
+                        return (true, true)
+                    }
+                    return (false, false)
                 }
-                return false
+                .CloseTab(idx) => {
+                    close_tab_at(mut app, mut ios, idx, mut sh, now_ns)
+                    return (true, true)
+                }
+                .NewTab => {
+                    open_new_tab(mut app, mut ios, sh, now_ns, "")
+                    return (true, true)
+                }
+                .None => return (false, false),
             }
-            .CloseTab(idx) => {
-                close_tab_at(mut app, mut ios, idx, mut sh, now_ns)
-                return true
-            }
-            .NewTab => {
-                open_new_tab(mut app, mut ios, sh, now_ns, "")
-                return true
-            }
-            .None => {}
         }
-        // Click-to-focus any split pane inside the active tab
+        // Consume clicks inside the bottom native GPU status bar (right edge opens Command Palette)
+        if status_h > 0.0 && y >= status_top {
+            if x >= app.view_w - 140.0 {
+                app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Customization))
+                return (true, false)
+            }
+            return (false, false)
+        }
+        // Click-to-focus any split pane inside the active tab (reusing layout rects below)
         if app.active < app.tabs.len() {
-            let (rects, _) = app.tab_layout(app.active)
-            if hit_test_panes(rects.view_of(), x, y) is .Some(hit) {
+            cached_rects = app.tab_layout(app.active)
+            have_rects = true
+            if hit_test_panes(cached_rects.view_of(), x, y) is .Some(hit) {
                 if app.focus_pane_id(hit.pane_id, now_ns) {
                     sync_window_title(app, sh)
                 }
@@ -1087,71 +1541,106 @@ priv fn handle_host_event(
         }
     }
 
-    let .Some((ti, pi)) = app.active_coords() else { return false }
+    let .Some((ti, pi)) = app.active_coords() else { return (false, false) }
     let active_pid: u64 = app.tabs[ti].panes[pi].id
-
-    // Exited-pane quick keys (Enter closes pane/tab, R restarts shell)
-    if app.tabs[ti].panes[pi].exited && ev.kind == ui.engine.EV_KEY {
-        if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 {
-            close_pane_by_id(mut app, mut ios, ti, active_pid, mut sh, now_ns)
-            return true
-        }
-        if ev.a == 114i32 || ev.a == 82i32 {
-            restart_active_pane(mut app, mut ios, sh, now_ns)
-            return true
-        }
-    }
-
-    // Intercept native inline autosuggestion accept/dismiss keys
     let pane_overlay_open: bool = !(app.tabs[ti].panes[pi].pane.overlay is ui.terminal.Overlay.None)
-    if ev.kind == ui.engine.EV_KEY && !pane_overlay_open {
-        let mods: vt.KeyMods = ui.terminal.mods_from_host(ev.mods)
-        let no_mods: bool = !mods.shift && !mods.alt && !mods.ctrl && !mods.super_key
-        if (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32) && no_mods && app.config.zsh_autosuggestions {
-            if extract_prompt_input(app.tabs[ti].panes[pi].pane) is .Some((_, _, typed)) {
-                app.history.record_and_persist(typed)
-            }
-            app.tabs[ti].panes[pi].ghost = .None
-            app.tabs[ti].panes[pi].dismissed_prefix = ""
-        }
-        if app.tabs[ti].panes[pi].ghost is .Some(g) {
-            let accept_full: bool = ((ev.a == ui.engine.HOST_KEY_RIGHT || ev.a == ui.engine.HOST_KEY_END) && no_mods)
-                || ((ev.a == 102i32 || ev.a == 70i32) && mods.ctrl && !mods.shift && !mods.alt && !mods.super_key)
-            let accept_word: bool = ev.a == ui.engine.HOST_KEY_RIGHT && !mods.shift && !mods.super_key && (mods.alt || mods.ctrl)
-            if accept_full {
-                let text: str = g.suffix.clone()
-                app.tabs[ti].panes[pi].ghost = .None
-                app.tabs[ti].panes[pi].dismissed_prefix = ""
-                send_raw_to_pane_id(mut ios, active_pid, std.bytes.of_str(text).view_of())
-                return true
-            }
-            if accept_word {
-                let word: str = next_suggestion_word(g.suffix)
-                if word.len() > 0u64 {
-                    app.tabs[ti].panes[pi].ghost = .None
-                    app.tabs[ti].panes[pi].dismissed_prefix = ""
-                    send_raw_to_pane_id(mut ios, active_pid, std.bytes.of_str(word).view_of())
-                    return true
-                }
-            }
-            if ev.a == ui.engine.HOST_KEY_ESCAPE && no_mods {
-                app.tabs[ti].panes[pi].dismissed_prefix = g.prefix.clone()
-                app.tabs[ti].panes[pi].ghost = .None
-                return true
-            }
+
+    // Drop chrome EV_UP / EV_MOVE events so they never reach the pane with out-of-bounds coordinates
+    if (ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_MOVE) && ((bar_h > 0.0 && app.pointer_y < bar_h) || (status_h > 0.0 && app.pointer_y >= status_top)) {
+        let dragging: bool = app.tabs[ti].panes[pi].pane.selection is .Some(_)
+        if !dragging {
+            return (false, false)
         }
     }
 
-    // Intercept Selene-level window/tab/split/overlay shortcuts
     if ev.kind == ui.engine.EV_KEY {
         let mods: vt.KeyMods = ui.terminal.mods_from_host(ev.mods)
-        if match_selene_shortcut(ev.a, mods, pane_overlay_open) is .Some(sc) {
+        let no_mods: bool = !mods.shift && !mods.alt && !mods.ctrl && !mods.super_key
+        let ctrl_only: bool = mods.ctrl && !mods.shift && !mods.alt && !mods.super_key
+
+        // Exited-pane quick keys (require no modifiers and no Find/SafePaste overlay)
+        if app.tabs[ti].panes[pi].exited && !pane_overlay_open && no_mods {
+            if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 {
+                close_pane_by_id(mut app, mut ios, ti, active_pid, mut sh, now_ns)
+                return (true, true)
+            }
+            if ev.a == 114i32 || ev.a == 82i32 {
+                restart_active_pane(mut app, mut ios, sh, now_ns)
+                return (true, true)
+            }
+        }
+
+        // Native inline autosuggestion accept/dismiss + keystroke input tracking
+        if !pane_overlay_open {
+            if app.tabs[ti].panes[pi].ghost is .Some(g) {
+                let accept_full: bool = ((ev.a == ui.engine.HOST_KEY_RIGHT || ev.a == ui.engine.HOST_KEY_END) && no_mods)
+                    || ((ev.a == 102i32 || ev.a == 70i32) && ctrl_only)
+                let accept_word: bool = ev.a == ui.engine.HOST_KEY_RIGHT && !mods.shift && !mods.super_key && (mods.alt || mods.ctrl)
+                if accept_full {
+                    let full_str: str = g.full_suffix.clone()
+                    let payload: Vec<u8> = std.bytes.of_str(full_str)
+                    app.tabs[ti].panes[pi].typed_buf.push(full_str)
+                    app.tabs[ti].panes[pi].ghost = .None
+                    app.tabs[ti].panes[pi].dismissed_prefix = ""
+                    send_raw_to_pane_id(mut ios, active_pid, payload.view_of())
+                    return (true, false)
+                }
+                if accept_word {
+                    let word: str = next_suggestion_word(g.full_suffix)
+                    if word.len() > 0u64 {
+                        app.tabs[ti].panes[pi].typed_buf.push(word)
+                        app.tabs[ti].panes[pi].ghost = .None
+                        app.tabs[ti].panes[pi].dismissed_prefix = ""
+                        send_raw_to_pane_id(mut ios, active_pid, std.bytes.of_str(word).view_of())
+                        return (true, false)
+                    }
+                }
+                if ev.a == ui.engine.HOST_KEY_ESCAPE && no_mods {
+                    app.tabs[ti].panes[pi].dismissed_prefix = g.prefix.clone()
+                    app.tabs[ti].panes[pi].ghost = .None
+                    return (true, false)
+                }
+            }
+
+            // Update native typed_buf mirror on editing & control keys
+            if (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32) && no_mods {
+                if !app.config.demo && !app.tabs[ti].panes[pi].exited {
+                    if app.tabs[ti].panes[pi].typed_buf.trim().len() > 0u64 {
+                        let cmd: str = app.tabs[ti].panes[pi].typed_buf.clone()
+                        app.history.record_and_persist(cmd)
+                    }
+                    // Refresh pure-Blood .git/HEAD branch on Enter (picks up git checkout/switch)
+                    app.tabs[ti].panes[pi].git_branch = read_git_branch(app.tabs[ti].panes[pi].cwd)
+                }
+                app.tabs[ti].panes[pi].typed_buf = ""
+                app.tabs[ti].panes[pi].ghost = .None
+                app.tabs[ti].panes[pi].dismissed_prefix = ""
+            } else if (ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == 8i32) && no_mods {
+                app.tabs[ti].panes[pi].typed_buf = without_last_char(app.tabs[ti].panes[pi].typed_buf)
+            } else if ctrl_only && (ev.a == 119i32 || ev.a == 87i32) {
+                app.tabs[ti].panes[pi].typed_buf = pop_last_word(app.tabs[ti].panes[pi].typed_buf)
+            } else if (ev.a == ui.engine.HOST_KEY_TAB && no_mods)
+                || (no_mods && (ev.a == ui.engine.HOST_KEY_UP || ev.a == ui.engine.HOST_KEY_DOWN || ev.a == ui.engine.HOST_KEY_LEFT || ev.a == ui.engine.HOST_KEY_HOME))
+                || (ctrl_only && (ev.a == 99i32 || ev.a == 67i32 || ev.a == 117i32 || ev.a == 85i32 || ev.a == 100i32 || ev.a == 68i32 || ev.a == 108i32 || ev.a == 76i32 || ev.a == 97i32 || ev.a == 65i32 || ev.a == 101i32 || ev.a == 69i32))
+            {
+                app.tabs[ti].panes[pi].typed_buf = ""
+                app.tabs[ti].panes[pi].ghost = .None
+                app.tabs[ti].panes[pi].dismissed_prefix = ""
+            }
+        }
+
+        // Selene-level window/tab/split/overlay shortcuts
+        let search_mode: SearchMode = if app.config.fuzzy_search { SearchMode.Fuzzy } else { SearchMode.Exact }
+        if match_selene_shortcut(ev.a, mods, pane_overlay_open, search_mode) is .Some(sc) {
             match sc {
                 .OpenPalette => {
-                    app.overlay = SeleneOverlay.CommandPalette(PaletteState { tab: PaletteTab.Customization, query: "", selected: 0u64 })
+                    app.overlay = SeleneOverlay.CommandPalette(PaletteState.open(app.config, PaletteTab.Customization))
                 }
                 .OpenHistory => {
-                    app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState { query: "", selected: 0u64 })
+                    app.overlay = SeleneOverlay.HistoryPicker(HistoryPickerState.open(app.history))
+                }
+                .OpenFuzzySearch => {
+                    app.overlay = SeleneOverlay.FuzzySearch(FuzzySearchState.open(app.tabs[ti].panes[pi].pane.term))
                 }
                 .NewTab => open_new_tab(mut app, mut ios, sh, now_ns, ""),
                 .CloseTab => close_tab_at(mut app, mut ios, app.active, mut sh, now_ns),
@@ -1167,16 +1656,10 @@ priv fn handle_host_event(
                 .SplitRight => split_active_pane(mut app, mut ios, SplitDir.Horizontal, sh, now_ns),
                 .SplitDown => split_active_pane(mut app, mut ios, SplitDir.Vertical, sh, now_ns),
                 .ClosePane => close_pane_by_id(mut app, mut ios, ti, active_pid, mut sh, now_ns),
-                .ToggleZoom => {
-                    if app.tabs[ti].panes.len() > 1u64 {
-                        app.tabs[ti].zoomed = !app.tabs[ti].zoomed
-                        app.sync_pane_focus_visuals(now_ns)
-                        resize_all_panes(mut app, ios, now_ns)
-                    }
-                }
+                .ToggleZoom => toggle_active_pane_zoom(mut app, ios, now_ns),
                 .FocusPane(dir) => {
                     if app.tabs[ti].panes.len() > 1u64 && !app.tabs[ti].zoomed {
-                        let (rects, _) = app.tab_layout(ti)
+                        let rects: Vec<PaneRect> = app.tab_layout(ti)
                         if find_neighbor_pane(rects.view_of(), active_pid, dir) is .Some(nid) {
                             if app.focus_pane_id(nid, now_ns) { sync_window_title(app, sh) }
                         }
@@ -1193,36 +1676,53 @@ priv fn handle_host_event(
                 .ZoomIn => apply_zoom(mut app, ios, sh, app.font_size_pt + 1.0, now_ns),
                 .ZoomOut => apply_zoom(mut app, ios, sh, app.font_size_pt - 1.0, now_ns),
                 .ZoomReset => apply_zoom(mut app, ios, sh, app.base_font_size_pt, now_ns),
-                .ReloadTheme => {
-                    app.config.color_theme = "omarchy"
-                    let _ = reload_omarchy_live(mut app, ios, mut sh, now_ns, true)
-                }
-                .ToggleTabBar => {
-                    app.config.tab_bar = match app.config.tab_bar {
-                        .Auto => TabBarMode.Always,
-                        .Always => TabBarMode.Never,
-                        .Never => TabBarMode.Auto,
-                    }
-                    resize_all_panes(mut app, ios, now_ns)
-                }
+                .ReloadTheme => reload_omarchy_all(mut app, ios, mut sh, now_ns),
+                .ToggleTabBar => cycle_tab_bar_mode(mut app, ios, now_ns),
             }
-            return true
+            return (true, true)
         }
     }
 
-    // Translate pointer coordinates relative to the active pane's split rectangle
-    let (rects, _) = app.tab_layout(ti)
-    let pane_origin_x: f32 = 0.0
-    let pane_origin_y: f32 = tab_bar_height(app.config.tab_bar, app.tabs.len())
-    let ri: u64 = 0u64
-    while ri < rects.len() {
-        if rects[ri].pane_id == active_pid {
-            pane_origin_x = rects[ri].x
-            pane_origin_y = rects[ri].y
-            break
+    // Track printable keystrokes / IME commits directly into active pane's typed_buf
+    let trackable: bool = can_track_typed_input(app.tabs[ti].panes[pi].pane, app.tabs[ti].panes[pi].exited, pane_overlay_open)
+    if ev.kind == ui.engine.EV_TEXT && trackable {
+        if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
+            if app.tabs[ti].panes[pi].typed_buf.len() < SUGGEST_MAX_CMD_LEN {
+                app.tabs[ti].panes[pi].typed_buf.push(std.text.from_scalar(ev.b.to_u32()))
+            }
         }
-        ri += 1u64
     }
+
+    // Only compute split layout on pointer/scroll events (zero Vec allocs on keyboard events!)
+    let target_pi: u64 = pi
+    let target_pid: u64 = active_pid
+    let pane_origin_x: f32 = 0.0
+    let pane_origin_y: f32 = bar_h
+    let is_pointer_ev: bool = ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_SCROLL
+    if is_pointer_ev && app.tabs[ti].panes.len() > 1u64 && !app.tabs[ti].zoomed {
+        let rects: Vec<PaneRect> = if have_rects { move cached_rects } else { app.tab_layout(ti) }
+        if ev.kind == ui.engine.EV_SCROLL {
+            if hit_test_panes(rects.view_of(), app.pointer_x, app.pointer_y) is .Some(hit) {
+                if app.tabs[ti].pane_index(hit.pane_id) is .Some(hpi) {
+                    target_pi = hpi
+                    target_pid = hit.pane_id
+                    pane_origin_x = hit.x
+                    pane_origin_y = hit.y
+                }
+            }
+        } else {
+            let ri: u64 = 0u64
+            while ri < rects.len() {
+                if rects[ri].pane_id == target_pid {
+                    pane_origin_x = rects[ri].x
+                    pane_origin_y = rects[ri].y
+                    break
+                }
+                ri += 1u64
+            }
+        }
+    }
+
     let adj_ev: ui.engine.HostEvent = if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
         let adj_x: i32 = ev.a - (pane_origin_x * 16.0).to_i32()
         let adj_y: i32 = ev.b - (pane_origin_y * 16.0).to_i32()
@@ -1235,54 +1735,89 @@ priv fn handle_host_event(
     } else {
         ""
     }
+    if ev.kind == ui.engine.EV_COMMIT && trackable && ime_txt.len() > 0u64 {
+        if app.tabs[ti].panes[pi].typed_buf.len() + ime_txt.len() <= SUGGEST_MAX_CMD_LEN {
+            app.tabs[ti].panes[pi].typed_buf.push(ime_txt)
+        }
+    }
+    let target_overlay_open: bool = !(app.tabs[ti].panes[target_pi].pane.overlay is ui.terminal.Overlay.None)
     let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
-        overlay_open: pane_overlay_open,
-        has_selection: app.tabs[ti].panes[pi].pane.selection is .Some(_),
+        overlay_open: target_overlay_open,
+        has_selection: app.tabs[ti].panes[target_pi].pane.selection is .Some(_),
         platform: ui.terminal.HostPlatform.current(),
     }
     let maybe_input: Option<ui.terminal.PaneInput> = ui.terminal.translate_host_event(
         adj_ev,
         app.metrics,
-        app.tabs[ti].panes[pi].pane.term.size(),
+        app.tabs[ti].panes[target_pi].pane.term.size(),
         app.pointer_x - pane_origin_x,
         app.pointer_y - pane_origin_y,
         ctx,
         ime_txt,
-        mut app.tabs[ti].panes[pi].tracker,
+        mut app.tabs[ti].panes[target_pi].tracker,
     )
     if maybe_input is .Some(inp) {
+        let had_dirty: bool = app.tabs[ti].panes[target_pi].pane.dirty
         let acts: Vec<ui.terminal.PaneAction> = []
-        app.tabs[ti].panes[pi].pane.handle_input(inp, now_ns, mut acts)
+        app.tabs[ti].panes[target_pi].pane.handle_input(inp, now_ns, mut acts)
+        let chrome_changed: bool = false
         if acts.len() > 0u64 {
-            if find_pane_io_index(ios, active_pid) is .Some(io_idx) {
-                let io: PaneIo = swap_pane_io(mut ios, io_idx, PaneIo.empty(active_pid))
-                dispatch_pane_actions(mut app, mut io, ti, pi, move acts, sh, now_ns)
+            if find_pane_io_index(ios, target_pid) is .Some(io_idx) {
+                let io: PaneIo = swap_pane_io(mut ios, io_idx, PaneIo.empty(target_pid))
+                chrome_changed = dispatch_pane_actions(mut app, mut io, ti, target_pi, move acts, sh, now_ns)
                 let empty_back: PaneIo = swap_pane_io(mut ios, io_idx, move io)
                 PaneIo.close(move empty_back)
             }
         }
-        return true
+        let became_dirty: bool = app.tabs[ti].panes[target_pi].pane.dirty && !had_dirty
+        let visual_changed: bool = became_dirty || chrome_changed || (ev.kind == ui.engine.EV_FOCUS) || (ev.kind == ui.engine.EV_BLUR)
+        let ghost_changed: bool = ev.kind != ui.engine.EV_MOVE && target_pid == active_pid && (became_dirty || target_overlay_open)
+        return (visual_changed, ghost_changed)
     }
-    false
+    (false, false)
 }
 
-priv fn compute_wait_ms(app: SeleneApp, now_ns: u64) -> u64 {
+priv fn compute_wait_ms(app: SeleneApp, ios: Vec<PaneIo>, now_ns: u64) -> u64 {
     let wait_ms: u64 = IDLE_WAIT_MS
+    let k: u64 = 0u64
+    while k < ios.len() {
+        if ios[k].session is .Some(s) {
+            if s.has_pending_tx() { return 2u64 }
+        }
+        k += 1u64
+    }
     if app.toast_text.len() > 0u64 && now_ns < app.toast_until_ns {
         let rem_ms: u64 = (app.toast_until_ns - now_ns) / 1_000_000u64 + 1u64
         if rem_ms < wait_ms { wait_ms = rem_ms }
     }
-    if app.active_coords() is .Some((ti, pi)) {
-        if app.tabs[ti].panes[pi].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
-            let rem_ms: u64 = if dl <= now_ns { 1u64 } else { (dl - now_ns) / 1_000_000u64 + 1u64 }
-            if rem_ms < wait_ms { wait_ms = rem_ms }
+    if app.active < app.tabs.len() {
+        let ti: u64 = app.active
+        let pi: u64 = 0u64
+        while pi < app.tabs[ti].panes.len() {
+            if !app.tabs[ti].zoomed || app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id {
+                if app.tabs[ti].panes[pi].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
+                    let rem_ms: u64 = if dl <= now_ns { 1u64 } else { (dl - now_ns) / 1_000_000u64 + 1u64 }
+                    if rem_ms < wait_ms { wait_ms = rem_ms }
+                }
+                if app.tabs[ti].panes[pi].pane.dirty && wait_ms > DEFAULT_WAIT_MS {
+                    wait_ms = DEFAULT_WAIT_MS
+                }
+            }
+            pi += 1u64
         }
-        if app.tabs[ti].panes[pi].bell_until_ns > now_ns {
-            let rem_ms: u64 = (app.tabs[ti].panes[pi].bell_until_ns - now_ns) / 1_000_000u64 + 1u64
-            if rem_ms < wait_ms { wait_ms = rem_ms }
-        }
-        if wait_ms > DEFAULT_WAIT_MS && app.tabs[ti].panes[pi].pane.dirty {
-            wait_ms = DEFAULT_WAIT_MS
+    }
+    if tab_bar_visible(app.config.tab_bar, app.tabs.len()) {
+        let ti: u64 = 0u64
+        while ti < app.tabs.len() {
+            let pi: u64 = 0u64
+            while pi < app.tabs[ti].panes.len() {
+                if app.tabs[ti].panes[pi].bell_until_ns > now_ns {
+                    let rem_ms: u64 = (app.tabs[ti].panes[pi].bell_until_ns - now_ns) / 1_000_000u64 + 1u64
+                    if rem_ms < wait_ms { wait_ms = rem_ms }
+                }
+                pi += 1u64
+            }
+            ti += 1u64
         }
     }
     if wait_ms == 0u64 { 1u64 } else { wait_ms }
@@ -1307,7 +1842,7 @@ priv fn close_all_tabs(
     }
 }
 
-priv fn run_selene() -> u8 needs {
+pub fn run_selene(edition: SeleneEdition) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -1320,21 +1855,44 @@ priv fn run_selene() -> u8 needs {
 } {
     std.sys.Process.ignore_sigpipe()
     let args: Vec<str> = std.os.args()
-    let cfg: SeleneConfig = load_config(args.view_of())
+    // Ultra-fast native prompt subcommand: `selene prompt [--shell bash|zsh] [--status N] [--style NAME]`
+    if args.len() >= 1u64 && args[0u64] == "prompt" {
+        let prompt_args: Vec<str> = []
+        let pi: u64 = 1u64
+        while pi < args.len() {
+            prompt_args.push(args[pi].clone())
+            pi += 1u64
+        }
+        return run_prompt_subcommand(prompt_args.view_of())
+    }
+    let (cfg, raw_shell) = load_config_with_shell_for(edition, args.view_of())
     if cfg.show_help {
-        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(help_text_for(edition)).view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
         return 0u8
     }
     if cfg.show_version {
         let ver: str = "selene "
         ver.push(SELENE_VERSION)
-        ver.push("\n")
+        ver.push(" (")
+        ver.push(edition.label())
+        ver.push(")\n")
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(ver).view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
         return 0u8
     }
 
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let launch_pwd: str = std.sys.Env.var("PWD") ?? ""
+    let cmdline_raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("/proc/self/cmdline")?) } catch { std.sys.IoError { .. } => .None }
+    let argv0: str = match cmdline_raw {
+        .Some(b) => parse_proc_cmdline_argv0(b.view_of()),
+        .None => "selene",
+    }
+    let selene_bin: str = resolve_self_binary(argv0, launch_pwd)
+    if !cfg.demo {
+        write_prompt_theme_file(home, cfg.prompt_theme)
+    }
+
     let (theme, raw_colors) = resolve_color_theme(cfg.color_theme, cfg.colors_toml_path)
-    let raw_shell: str = read_optional_text(cfg.shell_toml_path) ?? ""
     let sh: ui.Window = ui.Window.open(
         DEFAULT_WINDOW_W,
         DEFAULT_WINDOW_H,
@@ -1343,7 +1901,7 @@ priv fn run_selene() -> u8 needs {
         ui.SurfaceMode.Standard { min_w_pt: 320.0, min_h_pt: 200.0 },
     )
     if !sh.is_open() {
-        std.sys.Stdio.eprintln("selene: failed to open GPU window (ensure Vulkan/Wayland and wgpu-native v29 in /usr/local/lib are installed)")
+        std.sys.Stdio.eprintln("selene: failed to open GPU window (ensure Vulkan/Wayland and wgpu-native v29 are installed)")
         return 2u8
     }
     defer sh.close()
@@ -1355,19 +1913,16 @@ priv fn run_selene() -> u8 needs {
     let now_ns: u64 = std.sys.Clock.now()
     let init_cwd: str = cfg.cwd.clone()
     let font_sz: f32 = cfg.font_size_pt
-    let home: str = std.sys.Env.var("HOME") ?? ""
-    let data_home: str = match std.sys.Env.var("XDG_DATA_HOME") {
-        .Some(v) => if v.len() > 0u64 { move v } else if home.len() > 0u64 { std.path.join(home, ".local/share") } else { "" },
-        .None => if home.len() > 0u64 { std.path.join(home, ".local/share") } else { "" },
-    }
+    let data_home: str = xdg_dir("XDG_DATA_HOME", home, ".local/share")
     let hist_path: str = if data_home.len() > 0u64 { std.path.join(data_home, "selene/history") } else { "" }
     let history: SuggestHistory = SuggestHistory.new(hist_path)
-    if !cfg.demo {
-        history.load_user_history(home)
-    }
+    let history_loaded: bool = cfg.demo
+    let opacity_synced: bool = false
     let app: SeleneApp = SeleneApp {
         config: move cfg,
         theme: move theme,
+        home_dir: home.clone(),
+        selene_bin: move selene_bin,
         last_colors_raw: move raw_colors,
         last_shell_raw: move raw_shell,
         last_theme_check_ns: now_ns,
@@ -1394,18 +1949,27 @@ priv fn run_selene() -> u8 needs {
 
     let scene: ui.Scene<u8> = ui.Scene.new<u8>(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H)
     let ev_buf: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }; 64]
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PTY_READ_BUF_CAP)
     let tmpdir: Option<str> = std.sys.Env.var("TMPDIR")
     let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(tmpdir)
     let needs_draw: bool = true
+    let last_exit_check_ns: u64 = now_ns
+    let last_cursor: ui.PointerCursor = ui.PointerCursor.Default
 
     loop {
         if app.should_quit || !sh.is_open() { break }
         let frame_now: u64 = std.sys.Clock.now()
 
-        // 1. Drain live PTY output across all panes in all tabs
-        if drain_all_ptys(mut app, mut ios, sh, frame_now, kitty_limits, mut read_buf) {
+        // 1. Drain live PTY output (256 KiB buffer + 4 ms budget; isolates hidden background tabs)
+        let check_exit: bool = frame_now >= last_exit_check_ns + EXIT_POLL_INTERVAL_NS
+        if check_exit { last_exit_check_ns = frame_now }
+        let (active_pty_changed, visible_pty_changed) = drain_all_ptys(
+            mut app, mut ios, check_exit, sh, frame_now, kitty_limits, mut read_buf,
+        )
+        if active_pty_changed {
             let _ = app.refresh_active_ghost()
+        }
+        if visible_pty_changed {
             needs_draw = true
         }
 
@@ -1414,26 +1978,28 @@ priv fn run_selene() -> u8 needs {
             let ti: u64 = app.active
             let pi: u64 = 0u64
             while pi < app.tabs[ti].panes.len() {
-                let tick_acts: Vec<ui.terminal.PaneAction> = []
-                app.tabs[ti].panes[pi].pane.tick(frame_now, mut tick_acts)
-                if tick_acts.len() > 0u64 {
-                    let pid: u64 = app.tabs[ti].panes[pi].id
-                    if find_pane_io_index(ios, pid) is .Some(io_idx) {
-                        let io: PaneIo = swap_pane_io(mut ios, io_idx, PaneIo.empty(pid))
-                        dispatch_pane_actions(mut app, mut io, ti, pi, move tick_acts, sh, frame_now)
-                        let empty_back: PaneIo = swap_pane_io(mut ios, io_idx, move io)
-                        PaneIo.close(move empty_back)
+                if !app.tabs[ti].zoomed || app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id {
+                    let tick_acts: Vec<ui.terminal.PaneAction> = []
+                    app.tabs[ti].panes[pi].pane.tick(frame_now, mut tick_acts)
+                    if tick_acts.len() > 0u64 {
+                        let pid: u64 = app.tabs[ti].panes[pi].id
+                        if find_pane_io_index(ios, pid) is .Some(io_idx) {
+                            let io: PaneIo = swap_pane_io(mut ios, io_idx, PaneIo.empty(pid))
+                            let _ = dispatch_pane_actions(mut app, mut io, ti, pi, move tick_acts, sh, frame_now)
+                            let empty_back: PaneIo = swap_pane_io(mut ios, io_idx, move io)
+                            PaneIo.close(move empty_back)
+                        }
+                        needs_draw = true
                     }
-                    needs_draw = true
-                }
-                if app.tabs[ti].panes[pi].pane.dirty {
-                    needs_draw = true
+                    if app.tabs[ti].panes[pi].pane.dirty {
+                        needs_draw = true
+                    }
                 }
                 pi += 1u64
             }
         }
 
-        // 3. Periodic live Omarchy theme & font size reload (1 Hz when color_theme == "omarchy")
+        // 3. Periodic live Omarchy theme & font size check (raw-compare before parse)
         if frame_now >= app.last_theme_check_ns + THEME_POLL_INTERVAL_NS {
             app.last_theme_check_ns = frame_now
             if reload_omarchy_live(mut app, ios, mut sh, frame_now, false) {
@@ -1447,30 +2013,34 @@ priv fn run_selene() -> u8 needs {
             needs_draw = true
         }
 
-        // 5. Sync Kitty / custom-glyph GPU textures across active tab panes and update cursor
+        // 5. Sync Kitty / custom-glyph GPU textures across visible panes and update cursor on change
         if app.active < app.tabs.len() {
             let ti: u64 = app.active
             let pi: u64 = 0u64
             while pi < app.tabs[ti].panes.len() {
-                if app.tabs[ti].panes[pi].pane.has_pending_media_sync() {
+                if (!app.tabs[ti].zoomed || app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id) && app.tabs[ti].panes[pi].pane.has_pending_media_sync() {
                     app.tabs[ti].panes[pi].pane.sync_gpu_media(mut sh)
                     needs_draw = true
                 }
                 pi += 1u64
             }
             let bar_h: f32 = tab_bar_height(app.config.tab_bar, app.tabs.len())
+            let status_top: f32 = app.view_h - status_bar_height(app.config.status_bar)
             let over_link: bool = match app.active_coords() {
                 .Some((ati, api)) => app.tabs[ati].panes[api].pane.hover is .Some(_),
                 .None => false,
             }
             let want_cursor: ui.PointerCursor = if !(app.overlay is SeleneOverlay.None) {
                 ui.PointerCursor.Default
-            } else if app.pointer_y < bar_h || over_link {
+            } else if app.pointer_y < bar_h || (app.config.status_bar && app.pointer_y >= status_top) || over_link {
                 ui.PointerCursor.Pointer
             } else {
                 ui.PointerCursor.Text
             }
-            let _ = sh.set_cursor(want_cursor)
+            if want_cursor != last_cursor {
+                last_cursor = want_cursor
+                let _ = sh.set_cursor(want_cursor)
+            }
         }
 
         // 6. Step retained UI scene and present frame to Vulkan/wgpu swapchain
@@ -1485,24 +2055,49 @@ priv fn run_selene() -> u8 needs {
                 let ti: u64 = app.active
                 let pi: u64 = 0u64
                 while pi < app.tabs[ti].panes.len() {
-                    app.tabs[ti].panes[pi].pane.mark_presented()
+                    if !app.tabs[ti].zoomed || app.tabs[ti].panes[pi].id == app.tabs[ti].active_pane_id {
+                        app.tabs[ti].panes[pi].pane.mark_presented()
+                    }
                     pi += 1u64
                 }
             }
             needs_draw = false
+
+            // Apply saved compositor opacity & blur right after Frame 1 maps the Wayland toplevel
+            if !opacity_synced {
+                opacity_synced = true
+                if app.config.bg_alpha < 0.995 {
+                    apply_compositor_opacity(app.config.bg_alpha)
+                }
+                if !app.config.bg_blur {
+                    apply_compositor_blur(false)
+                }
+            }
+
+            // Defer bulk history loading until right after Frame 1 is presented for instant TTFF
+            if !history_loaded {
+                app.history.load_user_history(home)
+                history_loaded = true
+            }
         }
 
         // 7. Sleep until window input, PTY fd wake, or next blink/toast deadline
-        let wait_ms: u64 = compute_wait_ms(app, frame_now)
+        let poll_now: u64 = std.sys.Clock.now()
+        let wait_ms: u64 = compute_wait_ms(app, ios, poll_now)
         let n_ev: u64 = sh.poll(wait_ms, mut ev_buf)
-        let ev_i: u64 = 0u64
-        while ev_i < n_ev {
+        if n_ev > 0u64 {
             let ev_now: u64 = std.sys.Clock.now()
-            if handle_host_event(mut app, mut ios, ev_buf[ev_i], mut sh, mut scene, ev_now) {
-                let _ = app.refresh_active_ghost()
+            let batch_ghost_dirty: bool = false
+            let ev_i: u64 = 0u64
+            while ev_i < n_ev {
+                let (vis, gh) = handle_host_event(mut app, mut ios, ev_buf[ev_i], mut sh, mut scene, ev_now)
+                if vis { needs_draw = true }
+                if gh { batch_ghost_dirty = true }
+                ev_i += 1u64
+            }
+            if batch_ghost_dirty && app.refresh_active_ghost() {
                 needs_draw = true
             }
-            ev_i += 1u64
         }
     }
 
@@ -1510,6 +2105,7 @@ priv fn run_selene() -> u8 needs {
     0u8
 }
 
+/// Default Omarchy edition entry point (`build/selene`).
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -1518,6 +2114,6 @@ pub fn main() -> u8 {
         pty.PtySys,
         ui.terminal.KittyTransferSys,
     } {
-        run_selene()
+        run_selene(SeleneEdition.Omarchy)
     }
 }

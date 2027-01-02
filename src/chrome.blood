@@ -5,7 +5,7 @@ namespace selene
 
 /// Renders the entire Selene window frame into `v`.
 pub fn draw_selene(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
-    let bg_ui: ui.Color = ui.terminal.srgb_to_ui(app.theme.term.bg, app.config.bg_alpha)
+    let bg_ui: ui.Color = ui.terminal.srgb_to_ui(app.theme.term.bg, 1.0)
     let root_st: ui.StyleId = v.style(ui.Style { bg: .Some(bg_ui) })
 
     v.stack("selene_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
@@ -14,8 +14,11 @@ pub fn draw_selene(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
                 draw_tab_bar(app, now_ns, mut v)
             }
             if app.active < app.tabs.len() {
-                let vp_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len())
+                let vp_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len(), app.config.status_bar)
                 draw_tab_splits(app, app.active, app.view_w, vp_h, mut v)
+            }
+            if app.config.status_bar {
+                draw_status_bar(app, mut v)
             }
         }
         if app.active < app.tabs.len() && app.tabs[app.active].zoomed && app.tabs[app.active].panes.len() > 1u64 {
@@ -33,6 +36,7 @@ pub fn draw_selene(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
             .None => {}
             .CommandPalette(ps) => draw_command_palette(app, ps, mut v),
             .HistoryPicker(hs) => draw_history_picker(app, hs, mut v),
+            .FuzzySearch(fs) => draw_fuzzy_search(app, fs, mut v),
         }
     }
 }
@@ -43,7 +47,10 @@ priv fn draw_tab_splits(app: SeleneApp, tab_idx: u64, vp_w: f32, vp_h: f32, mut 
         draw_pane_leaf(app, tab_idx, tab.active_pane_id, vp_w, vp_h, mut v)
         return
     }
-    draw_split_node(app, tab_idx, tab.splits.root, vp_w, vp_h, mut v)
+    let div_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_border, 0.9)),
+    })
+    draw_split_node(app, tab_idx, tab.splits.root, vp_w, vp_h, div_st, mut v)
 }
 
 priv fn draw_split_node(
@@ -52,6 +59,7 @@ priv fn draw_split_node(
     node_idx: u64,
     w: f32,
     h: f32,
+    div_st: ui.StyleId,
     mut v: ui.View<u8>,
 ) {
     let tree: SplitTree = app.tabs[tab_idx].splits
@@ -62,9 +70,6 @@ priv fn draw_split_node(
         }
         .Split { dir, ratio, first, second } => {
             let r: f32 = if ratio < 0.15 { 0.15 } else if ratio > 0.85 { 0.85 } else { ratio }
-            let div_st: ui.StyleId = v.style(ui.Style {
-                bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_border, 0.9)),
-            })
             let key: str = "sp_"
             std.text.push_u64(mut key, node_idx)
             match dir {
@@ -73,9 +78,9 @@ priv fn draw_split_node(
                     let w1: f32 = usable * r
                     let w2: f32 = usable - w1
                     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 0.0 }) { mut v =>
-                        draw_split_node(app, tab_idx, first, w1, h, mut v)
+                        draw_split_node(app, tab_idx, first, w1, h, div_st, mut v)
                         v.rect("div", ui.Box { style: div_st, w: .Fixed { pt: SPLIT_DIVIDER_PT }, h: .Fixed { pt: h } })
-                        draw_split_node(app, tab_idx, second, w2, h, mut v)
+                        draw_split_node(app, tab_idx, second, w2, h, div_st, mut v)
                     }
                 }
                 .Vertical => {
@@ -83,9 +88,9 @@ priv fn draw_split_node(
                     let h1: f32 = usable * r
                     let h2: f32 = usable - h1
                     v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 0.0 }) { mut v =>
-                        draw_split_node(app, tab_idx, first, w, h1, mut v)
+                        draw_split_node(app, tab_idx, first, w, h1, div_st, mut v)
                         v.rect("div", ui.Box { style: div_st, w: .Fixed { pt: w }, h: .Fixed { pt: SPLIT_DIVIDER_PT } })
-                        draw_split_node(app, tab_idx, second, w, h2, mut v)
+                        draw_split_node(app, tab_idx, second, w, h2, div_st, mut v)
                     }
                 }
             }
@@ -119,44 +124,64 @@ priv fn draw_tab_bar(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
     let label_font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MEDIUM, size_pt: ui_px, explicit_face: true }
     let badge_font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: badge_px, explicit_face: true }
 
+    // Hoist shared styles outside the tab loop
+    let pill_active_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_active_bg, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 },
+    })
+    let pill_inactive_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_inactive_bg, 0.82)),
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 },
+    })
+    let accent_bar_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
+        radius: 1.0,
+    })
+    let title_active_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)),
+        font: label_font,
+    })
+    let title_inactive_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.9)),
+        font: label_font,
+    })
+    let close_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.72)),
+        font: badge_font,
+    })
+    let idx_active_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 0.95)),
+        font: badge_font,
+    })
+    let idx_inactive_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.65)),
+        font: badge_font,
+    })
+    let dot_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.warning, 1.0)),
+        radius: 3.0,
+    })
+    let plus_box_st: ui.StyleId = v.style(ui.Style {
+        radius: 5.0,
+    })
+    let plus_txt_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.95)),
+        font: label_font,
+    })
+
     v.col("selene_tabbar_wrap", ui.Box { w: .Fill, h: .Fixed { pt: TAB_BAR_HEIGHT_PT }, gap: 0.0 }) { mut v =>
         v.row("selene_tabbar", ui.Box {
             style: bar_st,
             w: .Fill,
             h: .Fixed { pt: TAB_BAR_HEIGHT_PT - 1.0 },
-            gap: 4.0,
+            gap: TAB_GAP_PT,
             align: ui.Align.End,
         }) { mut v =>
             let i: u64 = 0u64
             while i < app.tabs.len() {
                 let is_active: bool = i == app.active
-                let tab_bg: ui.Color = if is_active {
-                    ui.terminal.srgb_to_ui(app.theme.tab_active_bg, 1.0)
-                } else {
-                    ui.terminal.srgb_to_ui(app.theme.tab_inactive_bg, 0.82)
-                }
-                let tab_fg: ui.Color = if is_active {
-                    ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)
-                } else {
-                    ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.9)
-                }
-                let pill_st: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(tab_bg),
-                    radius: 6.0,
-                    pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 },
-                })
-                let accent_bar_st: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
-                    radius: 1.0,
-                })
-                let title_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(tab_fg),
-                    font: label_font,
-                })
-                let close_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.72)),
-                    font: badge_font,
-                })
                 let bell_active: bool = app.tabs[i].has_bell(now_ns)
                 let title_str: str = app.tabs[i].display_title(i + 1u64)
                 let num_str: str = ""
@@ -170,7 +195,7 @@ priv fn draw_tab_bar(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
                 std.text.push_u64(mut tab_key, app.tabs[i].id)
 
                 v.col(tab_key, ui.Box {
-                    style: pill_st,
+                    style: if is_active { pill_active_st } else { pill_inactive_st },
                     w: .Fixed { pt: slot_w },
                     h: .Fixed { pt: TAB_BAR_HEIGHT_PT - 4.0 },
                     gap: 0.0,
@@ -182,24 +207,12 @@ priv fn draw_tab_bar(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
                     }
                     v.row("inner", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: ui.Align.Center }) { mut v =>
                         if bell_active {
-                            let dot_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(ui.terminal.srgb_to_ui(app.theme.warning, 1.0)),
-                                radius: 3.0,
-                            })
                             v.rect("bell", ui.Box { style: dot_st, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
                         } else {
-                            let idx_st: ui.StyleId = v.style(ui.Style {
-                                color: .Some(if is_active {
-                                    ui.terminal.srgb_to_ui(app.theme.accent, 0.95)
-                                } else {
-                                    ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.65)
-                                }),
-                                font: badge_font,
-                            })
-                            v.text("num", num_str, idx_st)
+                            v.text("num", num_str, if is_active { idx_active_st } else { idx_inactive_st })
                         }
                         v.row("title_wrap", ui.Box { w: .Fill, h: .Hug, align: ui.Align.Center }) { mut v =>
-                            v.text("lbl", title_str, title_st)
+                            v.text("lbl", title_str, if is_active { title_active_st } else { title_inactive_st })
                         }
                         v.text("x", "×", close_st)
                     }
@@ -207,20 +220,14 @@ priv fn draw_tab_bar(app: SeleneApp, now_ns: u64, mut v: ui.View<u8>) {
                 i += 1u64
             }
 
-            let plus_st: ui.StyleId = v.style(ui.Style {
-                color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.95)),
-                font: label_font,
-                pad: ui.Insets.xy(8.0, 4.0),
-                radius: 5.0,
-            })
             v.row("selene_new_tab", ui.Box {
-                style: plus_st,
+                style: plus_box_st,
                 w: .Fixed { pt: TAB_NEW_BTN_W_PT },
                 h: .Fixed { pt: TAB_BAR_HEIGHT_PT - 6.0 },
                 align: ui.Align.Center,
                 justify: ui.Justify.Center,
             }) { mut v =>
-                v.text("plus", "+", plus_st)
+                v.text("plus", "+", plus_txt_st)
             }
         }
         v.rect("selene_tabbar_border", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
@@ -255,9 +262,97 @@ priv fn draw_zoom_badge(app: SeleneApp, mut v: ui.View<u8>) {
     }
 }
 
+priv fn draw_status_bar(app: SeleneApp, mut v: ui.View<u8>) {
+    let bar_bg: ui.Color = ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.98)
+    let border_c: ui.Color = ui.terminal.srgb_to_ui(app.theme.tab_border, 0.72)
+    let line_st: ui.StyleId = v.style(ui.Style { bg: .Some(border_c) })
+    let bar_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(bar_bg),
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
+        clip_children: true,
+    })
+    let sub_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.72)
+    let mono_font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: sub_px, explicit_face: true }
+    let bold_font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_BOLD, size_pt: sub_px, explicit_face: true }
+    let cwd_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 0.95)),
+        font: mono_font,
+    })
+    let git_pill_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 0.16)),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let git_txt_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
+        font: bold_font,
+    })
+    let meta_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.9)),
+        font: mono_font,
+    })
+
+    let (cwd_shown, git_branch, split_count): (str, str, u64) = match app.active_coords() {
+        .Some((ti, pi)) => (
+            shorten_cwd_for_status(app.tabs[ti].panes[pi].cwd, app.home_dir),
+            app.tabs[ti].panes[pi].git_branch.clone(),
+            app.tabs[ti].panes.len(),
+        ),
+        .None => ("~", "", 1u64),
+    }
+
+    let right_meta: str = if app.config.edition == SeleneEdition.Omarchy {
+        let s: str = app.config.prompt_theme.clone()
+        s.push(" · ")
+        std.text.push_u64(mut s, (app.font_size_pt + 0.5).to_u64())
+        s.push("pt")
+        s
+    } else {
+        let s: str = app.config.color_theme.clone()
+        s.push(" · ")
+        s.push(app.faces.family)
+        s.push(" ")
+        std.text.push_u64(mut s, (app.font_size_pt + 0.5).to_u64())
+        s.push("pt")
+        s
+    }
+    if app.view_w >= 760.0 {
+        right_meta.push("  ·  Ctrl+Shift+P")
+    }
+
+    v.col("selene_statusbar_wrap", ui.Box { w: .Fill, h: .Fixed { pt: STATUS_BAR_HEIGHT_PT }, gap: 0.0 }) { mut v =>
+        v.rect("selene_statusbar_border", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.row("selene_statusbar", ui.Box {
+            style: bar_st,
+            w: .Fill,
+            h: .Fixed { pt: STATUS_BAR_HEIGHT_PT - 1.0 },
+            gap: 8.0,
+            align: ui.Align.Center,
+        }) { mut v =>
+            v.text("sb_cwd", cwd_shown, cwd_st)
+            if git_branch.len() > 0u64 {
+                let gtxt: str = " "
+                gtxt.push(git_branch)
+                v.row("sb_git", ui.Box { style: git_pill_st, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
+                    v.text("gt", gtxt, git_txt_st)
+                }
+            }
+            if split_count > 1u64 {
+                let sp_txt: str = ""
+                std.text.push_u64(mut sp_txt, split_count)
+                sp_txt.push(" panes")
+                v.text("sb_splits", sp_txt, meta_st)
+            }
+            v.row("sb_spacer", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+            v.text("sb_meta", right_meta, meta_st)
+        }
+    }
+}
+
 priv fn draw_toast(app: SeleneApp, mut v: ui.View<u8>) {
+    let bottom_pad: f32 = 14.0 + status_bar_height(app.config.status_bar)
     let wrap_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 14.0 },
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: bottom_pad },
     })
     let pill_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.95)),
@@ -296,8 +391,9 @@ priv fn draw_exited_banner(app: SeleneApp, ti: u64, pi: u64, mut v: ui.View<u8>)
         }
         .None => "Process exited — Enter to close pane, R to restart",
     }
+    let bottom_pad: f32 = 14.0 + status_bar_height(app.config.status_bar)
     let wrap_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 14.0 },
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: bottom_pad },
     })
     let pill_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.96)),
@@ -368,15 +464,16 @@ priv fn draw_ghost_suggestion(
         if solid_block_cursor {
             let dec: std.text.Decoded = std.text.decode_char(g.suffix, 0u64)
             let split: u64 = if dec.len > 0u64 && dec.len <= g.suffix.len() { dec.len } else { g.suffix.len() }
+            let lead_cells: f32 = if is_wide_scalar(dec.c) { 2.0 } else { 1.0 }
             let first_ch: str = g.suffix[0u64..split].clone()
             let _ = v.paint_text(first_ch, ui.PaintText {
-                at: ui.Rect.new(x, y, cw * 1.5, ch),
+                at: ui.Rect.new(x, y, cw * (lead_cells + 0.5), ch),
                 color: cursor_ink,
                 font,
                 shift_y: 0.0,
             })
             if split < g.suffix.len() {
-                let tail_x: f32 = x + cw
+                let tail_x: f32 = x + cw * lead_cells
                 let tail_w: f32 = right_limit - tail_x
                 if tail_w > 4.0 {
                     let tail: str = g.suffix[split..g.suffix.len()].clone()
@@ -399,8 +496,25 @@ priv fn draw_ghost_suggestion(
     }
 }
 
+priv fn overlay_max_rows(view_h: f32, row_h: f32) -> u64 {
+    let avail: f32 = view_h - 190.0
+    if !(avail > row_h) { return 3u64 }
+    let fit: u64 = (avail / row_h).to_u64()
+    if fit < 3u64 { 3u64 } else if fit > 10u64 { 10u64 } else { fit }
+}
+
+priv fn format_scroll_range(win_start: u64, win_end: u64, total: u64) -> str {
+    if total == 0u64 { return "0" }
+    let s: str = ""
+    std.text.push_u64(mut s, win_start + 1u64)
+    s.push("–")
+    std.text.push_u64(mut s, win_end)
+    s.push(" of ")
+    std.text.push_u64(mut s, total)
+    s
+}
+
 priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8>) {
-    let items: Vec<PaletteItem> = filter_palette_items(app.config, ps.tab, ps.query)
     let card_w: f32 = if app.view_w > 660.0 { 600.0 } else { app.view_w - 40.0 }
     let title_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.9)
     let body_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.82)
@@ -408,7 +522,7 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
 
     let backdrop_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48)),
-        pad: ui.Insets { left: 16.0, top: 52.0, right: 16.0, bottom: 24.0 },
+        pad: ui.Insets { left: 16.0, top: 44.0, right: 16.0, bottom: 20.0 },
         overlay: true,
     })
     let card_st: ui.StyleId = v.style(ui.Style {
@@ -417,6 +531,7 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
         border_w: 1.5,
         radius: 12.0,
         pad: ui.Insets.all(14.0),
+        clip_children: true,
         overlay: true,
     })
     let is_cust: bool = ps.tab == PaletteTab.Customization
@@ -446,6 +561,7 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
         border_w: 1.0,
         radius: 8.0,
         pad: ui.Insets.xy(12.0, 9.0),
+        clip_children: true,
     })
     let query_st: ui.StyleId = v.style(ui.Style {
         color: .Some(ui.terminal.srgb_to_ui(if ps.query.len() > 0u64 { app.theme.tab_fg } else { app.theme.tab_muted_fg }, 1.0)),
@@ -455,6 +571,54 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
         color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.85)),
         font: ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: sub_px, explicit_face: true },
     })
+    let row_sel_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.term.selection_bg, 0.85)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let row_idle_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.0)),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let lbl_sel_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_MEDIUM, size_pt: body_px, explicit_face: true },
+    })
+    let lbl_idle_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_MEDIUM, size_pt: body_px, explicit_face: true },
+    })
+    let det_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.9)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_REGULAR, size_pt: sub_px, explicit_face: true },
+    })
+    let bdg_hi_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 0.92)),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+    })
+    let bdg_dim_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_border, 0.9)),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+    })
+    let bdg_hi_txt: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent_fg, 1.0)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_BOLD, size_pt: sub_px, explicit_face: true },
+    })
+    let bdg_dim_txt: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_BOLD, size_pt: sub_px, explicit_face: true },
+    })
+
+    let total: u64 = ps.items.len()
+    let max_rows: u64 = overlay_max_rows(app.view_h, 46.0)
+    let sel: u64 = if total == 0u64 { 0u64 } else if ps.selected >= total { total - 1u64 } else { ps.selected }
+    let win_start: u64 = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+    let win_end: u64 = if win_start + max_rows < total { win_start + max_rows } else { total }
 
     v.col("selene_palette_bg", ui.Box {
         style: backdrop_st,
@@ -470,7 +634,6 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
             gap: 8.0,
         }) { mut v =>
             v.describe_dialog()
-            // Segmented tab bar: Customization | Actions  [Tab ⇄]
             v.row("pal_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
                 v.row("pal_tab_cust", ui.Box { style: if is_cust { tab_active_st } else { tab_inactive_st }, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
                     v.text("tc", "Customization", if is_cust { tab_active_txt } else { tab_inactive_txt })
@@ -488,20 +651,19 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
                 s.push("▏")
                 s
             } else if is_cust {
-                "> Filter fonts, themes, prompts, cursor, opacity..."
+                if app.config.edition == SeleneEdition.Omarchy {
+                    "> Filter prompts, status bar, cursor, opacity..."
+                } else {
+                    "> Filter prompts, fonts, themes, cursor, opacity..."
+                }
             } else {
-                "> Filter splits, tabs, history, zoom, sync..."
+                "> Filter splits, tabs, history, zoom..."
             }
             v.row("pal_input", ui.Box { style: input_box_st, w: .Fill, h: .Hug, align: ui.Align.Center }) { mut v =>
                 v.text("q", prompt_line, query_st)
             }
 
-            let max_rows: u64 = 10u64
-            let sel: u64 = if items.len() == 0u64 { 0u64 } else if ps.selected >= items.len() { items.len() - 1u64 } else { ps.selected }
-            let win_start: u64 = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
-            let win_end: u64 = if win_start + max_rows < items.len() { win_start + max_rows } else { items.len() }
-
-            if items.len() == 0u64 {
+            if total == 0u64 {
                 let empty_msg: str = if is_cust {
                     "No matches in Customization — press Tab for Actions"
                 } else {
@@ -512,61 +674,39 @@ priv fn draw_command_palette(app: SeleneApp, ps: PaletteState, mut v: ui.View<u8
                 let idx: u64 = win_start
                 while idx < win_end {
                     let is_sel: bool = idx == sel
-                    let row_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(if is_sel {
-                            ui.terminal.srgb_to_ui(app.theme.term.selection_bg, 0.85)
-                        } else {
-                            ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.0)
-                        }),
-                        radius: 7.0,
-                        pad: ui.Insets.xy(10.0, 6.0),
-                    })
-                    let lbl_st: ui.StyleId = v.style(ui.Style {
-                        color: .Some(ui.terminal.srgb_to_ui(if is_sel { app.theme.accent } else { app.theme.tab_fg }, 1.0)),
-                        font: ui.Font { scale: 1.0, face: ui.FACE_MEDIUM, size_pt: body_px, explicit_face: true },
-                    })
-                    let det_st: ui.StyleId = v.style(ui.Style {
-                        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.9)),
-                        font: ui.Font { scale: 1.0, face: ui.FACE_REGULAR, size_pt: sub_px, explicit_face: true },
-                    })
-                    let badge_str: str = items[idx].badge
+                    let badge_str: str = ps.items[idx].badge
                     let row_key: str = "prow_"
                     std.text.push_u64(mut row_key, idx)
-                    v.row(row_key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                    v.row(row_key, ui.Box { style: if is_sel { row_sel_st } else { row_idle_st }, w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
                         v.col("lcol", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                            v.text("lbl", items[idx].label, lbl_st)
-                            v.text("det", items[idx].detail, det_st)
+                            v.text("lbl", ps.items[idx].label, if is_sel { lbl_sel_st } else { lbl_idle_st })
+                            v.text("det", ps.items[idx].detail, det_st)
                         }
                         if badge_str.len() > 0u64 {
-                            let is_hi: bool = badge_str == "ON" || badge_str == "ACTIVE" || badge_str == "SAVE"
-                            let b_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(if is_hi {
-                                    ui.terminal.srgb_to_ui(app.theme.accent, 0.92)
-                                } else {
-                                    ui.terminal.srgb_to_ui(app.theme.tab_border, 0.9)
-                                }),
-                                radius: 5.0,
-                                pad: ui.Insets.xy(7.0, 3.0),
-                            })
-                            let b_txt: ui.StyleId = v.style(ui.Style {
-                                color: .Some(ui.terminal.srgb_to_ui(if is_hi { app.theme.accent_fg } else { app.theme.tab_fg }, 1.0)),
-                                font: ui.Font { scale: 1.0, face: ui.FACE_BOLD, size_pt: sub_px, explicit_face: true },
-                            })
-                            v.row("bdg", ui.Box { style: b_st, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
-                                v.text("bt", badge_str, b_txt)
+                            let is_hi: bool = badge_str == "ON" || badge_str == "ACTIVE" || badge_str == "SAVE" || badge_str == "BLUR"
+                            v.row("bdg", ui.Box { style: if is_hi { bdg_hi_st } else { bdg_dim_st }, w: .Hug, h: .Hug, align: ui.Align.Center }) { mut v =>
+                                v.text("bt", badge_str, if is_hi { bdg_hi_txt } else { bdg_dim_txt })
                             }
                         }
                     }
                     idx += 1u64
                 }
             }
-            v.text("pal_hint", "Tab Switch Tab  ·  ↑↓ Navigate  ·  Enter Apply  ·  Esc Close", hint_st)
+            v.row("pal_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                let foot_hint: str = if is_cust {
+                    "Tab Switch  ·  ↑↓ Navigate  ·  Space Toggle  ·  Esc Close"
+                } else {
+                    "Tab Switch  ·  ↑↓ Navigate  ·  Enter Run  ·  Esc Close"
+                }
+                v.text("pal_hint", foot_hint, hint_st)
+                v.row("pal_foot_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                v.text("pal_cnt", format_scroll_range(win_start, win_end, total), hint_st)
+            }
         }
     }
 }
 
 priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.View<u8>) {
-    let entries: Vec<str> = filter_history_entries(app.history, hs.query, 40u64)
     let card_w: f32 = if app.view_w > 680.0 { 620.0 } else { app.view_w - 40.0 }
     let title_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.9)
     let body_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.84)
@@ -574,7 +714,7 @@ priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.Vi
 
     let backdrop_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48)),
-        pad: ui.Insets { left: 16.0, top: 56.0, right: 16.0, bottom: 24.0 },
+        pad: ui.Insets { left: 16.0, top: 48.0, right: 16.0, bottom: 20.0 },
         overlay: true,
     })
     let card_st: ui.StyleId = v.style(ui.Style {
@@ -583,6 +723,7 @@ priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.Vi
         border_w: 1.5,
         radius: 12.0,
         pad: ui.Insets.all(14.0),
+        clip_children: true,
         overlay: true,
     })
     let input_box_st: ui.StyleId = v.style(ui.Style {
@@ -591,6 +732,7 @@ priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.Vi
         border_w: 1.0,
         radius: 8.0,
         pad: ui.Insets.xy(12.0, 9.0),
+        clip_children: true,
     })
     let query_st: ui.StyleId = v.style(ui.Style {
         color: .Some(ui.terminal.srgb_to_ui(if hs.query.len() > 0u64 { app.theme.tab_fg } else { app.theme.tab_muted_fg }, 1.0)),
@@ -600,6 +742,32 @@ priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.Vi
         color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.85)),
         font: ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: sub_px, explicit_face: true },
     })
+    let row_sel_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.term.selection_bg, 0.85)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let row_idle_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.0)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let cmd_sel_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
+        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: body_px, explicit_face: true },
+    })
+    let cmd_idle_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)),
+        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: body_px, explicit_face: true },
+    })
+
+    let total: u64 = hs.matches.len()
+    let max_rows: u64 = overlay_max_rows(app.view_h, 34.0)
+    let sel: u64 = if total == 0u64 { 0u64 } else if hs.selected >= total { total - 1u64 } else { hs.selected }
+    let win_start: u64 = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+    let win_end: u64 = if win_start + max_rows < total { win_start + max_rows } else { total }
 
     v.col("selene_hist_bg", ui.Box {
         style: backdrop_st,
@@ -627,39 +795,144 @@ priv fn draw_history_picker(app: SeleneApp, hs: HistoryPickerState, mut v: ui.Vi
                 v.text("q", prompt_line, query_st)
             }
 
-            let max_rows: u64 = 10u64
-            let sel: u64 = if entries.len() == 0u64 { 0u64 } else if hs.selected >= entries.len() { entries.len() - 1u64 } else { hs.selected }
-            let win_start: u64 = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
-            let win_end: u64 = if win_start + max_rows < entries.len() { win_start + max_rows } else { entries.len() }
-
-            if entries.len() == 0u64 {
+            if total == 0u64 {
                 v.text("empty", "No matching history entries", hint_st)
             } else {
                 let idx: u64 = win_start
                 while idx < win_end {
                     let is_sel: bool = idx == sel
-                    let row_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(if is_sel {
-                            ui.terminal.srgb_to_ui(app.theme.term.selection_bg, 0.85)
-                        } else {
-                            ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.0)
-                        }),
-                        radius: 6.0,
-                        pad: ui.Insets.xy(10.0, 6.0),
-                    })
-                    let cmd_st: ui.StyleId = v.style(ui.Style {
-                        color: .Some(ui.terminal.srgb_to_ui(if is_sel { app.theme.accent } else { app.theme.tab_fg }, 1.0)),
-                        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: body_px, explicit_face: true },
-                    })
                     let row_key: str = "hrow_"
                     std.text.push_u64(mut row_key, idx)
-                    v.row(row_key, ui.Box { style: row_st, w: .Fill, h: .Hug, align: ui.Align.Center }) { mut v =>
-                        v.text("cmd", entries[idx], cmd_st)
+                    v.row(row_key, ui.Box { style: if is_sel { row_sel_st } else { row_idle_st }, w: .Fill, h: .Hug, align: ui.Align.Center }) { mut v =>
+                        v.text("cmd", hs.matches[idx], if is_sel { cmd_sel_st } else { cmd_idle_st })
                     }
                     idx += 1u64
                 }
             }
-            v.text("hist_hint", "↑↓ Navigate  ·  Enter Run  ·  Tab Insert  ·  Esc Close", hint_st)
+            v.row("hist_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                v.text("hist_hint", "↑↓ Navigate  ·  Enter Run  ·  Tab Insert  ·  Esc Close", hint_st)
+                v.row("hist_foot_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                v.text("hist_cnt", format_scroll_range(win_start, win_end, total), hint_st)
+            }
+        }
+    }
+}
+
+priv fn draw_fuzzy_search(app: SeleneApp, fs: FuzzySearchState, mut v: ui.View<u8>) {
+    let card_w: f32 = if app.view_w > 720.0 { 660.0 } else { app.view_w - 40.0 }
+    let title_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.9)
+    let body_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.82)
+    let sub_px: f32 = font_pt_to_render_px(app.base_font_size_pt * 0.72)
+
+    let backdrop_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48)),
+        pad: ui.Insets { left: 16.0, top: 44.0, right: 16.0, bottom: 20.0 },
+        overlay: true,
+    })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.98)),
+        border: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 0.72)),
+        border_w: 1.5,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+        clip_children: true,
+        overlay: true,
+    })
+    let input_box_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.term.bg, 1.0)),
+        border: .Some(ui.terminal.srgb_to_ui(app.theme.tab_border, 0.9)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 9.0),
+        clip_children: true,
+    })
+    let query_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(if fs.query.len() > 0u64 { app.theme.tab_fg } else { app.theme.tab_muted_fg }, 1.0)),
+        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: title_px, explicit_face: true },
+    })
+    let hint_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_muted_fg, 0.85)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: sub_px, explicit_face: true },
+    })
+    let row_sel_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.term.selection_bg, 0.85)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let row_idle_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.terminal.srgb_to_ui(app.theme.tab_bar_bg, 0.0)),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        clip_children: true,
+    })
+    let ln_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 0.85)),
+        font: ui.Font { scale: 1.0, face: ui.FACE_MONO, size_pt: sub_px, explicit_face: true },
+    })
+    let txt_sel_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.accent, 1.0)),
+        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: body_px, explicit_face: true },
+    })
+    let txt_idle_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(ui.terminal.srgb_to_ui(app.theme.tab_fg, 1.0)),
+        font: ui.Font { scale: 1.0, face: app.faces.mono, size_pt: body_px, explicit_face: true },
+    })
+
+    let total: u64 = fs.matches.len()
+    let max_rows: u64 = overlay_max_rows(app.view_h, 34.0)
+    let sel: u64 = if total == 0u64 { 0u64 } else if fs.selected >= total { total - 1u64 } else { fs.selected }
+    let win_start: u64 = if sel >= max_rows { sel - max_rows + 1u64 } else { 0u64 }
+    let win_end: u64 = if win_start + max_rows < total { win_start + max_rows } else { total }
+
+    v.col("selene_fuzzy_bg", ui.Box {
+        style: backdrop_st,
+        w: .Fill,
+        h: .Fill,
+        align: ui.Align.Center,
+        justify: ui.Justify.Start,
+    }) { mut v =>
+        v.col("selene_fuzzy_card", ui.Box {
+            style: card_st,
+            w: .Fixed { pt: card_w },
+            h: .Hug,
+            gap: 8.0,
+        }) { mut v =>
+            v.describe_dialog()
+            let prompt_line: str = if fs.query.len() > 0u64 {
+                let s: str = "Search: "
+                s.push(fs.query)
+                s.push("▏")
+                s
+            } else {
+                "Search: type to fuzzy-search terminal scrollback..."
+            }
+            v.row("fuzzy_input", ui.Box { style: input_box_st, w: .Fill, h: .Hug, align: ui.Align.Center }) { mut v =>
+                v.text("q", prompt_line, query_st)
+            }
+
+            if total == 0u64 {
+                v.text("empty", "No matching lines in scrollback", hint_st)
+            } else {
+                let idx: u64 = win_start
+                while idx < win_end {
+                    let is_sel: bool = idx == sel
+                    let ln_label: str = "L"
+                    std.text.push_u64(mut ln_label, fs.matches[idx].abs_row + 1u64)
+                    let row_key: str = "frow_"
+                    std.text.push_u64(mut row_key, idx)
+                    v.row(row_key, ui.Box { style: if is_sel { row_sel_st } else { row_idle_st }, w: .Fill, h: .Hug, gap: 10.0, align: ui.Align.Center }) { mut v =>
+                        v.text("ln", ln_label, ln_st)
+                        v.text("txt", fs.matches[idx].text, if is_sel { txt_sel_st } else { txt_idle_st })
+                    }
+                    idx += 1u64
+                }
+            }
+            v.row("fuzzy_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                v.text("fuzzy_hint", "↑↓ Navigate  ·  Enter Jump  ·  Tab Copy  ·  Esc Close", hint_st)
+                v.row("fuzzy_foot_sp", ui.Box { w: .Fill, h: .Hug }) { mut _v => }
+                v.text("fuzzy_cnt", format_scroll_range(win_start, win_end, total), hint_st)
+            }
         }
     }
 }

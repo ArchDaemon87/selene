@@ -1,0 +1,434 @@
+/// Native pure-Blood prompt renderer (`selene prompt`) and minimal shell bridge (`namespace selene`).
+///
+/// Renders `darkblood`, `minimal`, `powerline`, and `robbyrussell` prompts directly from compiled
+/// Blood code (zero external prompt binaries, zero `git` forks via pure-Blood `.git/HEAD` reading,
+/// ANSI 16-color palette syncing with Omarchy's live theme, and OSC 7 + OSC 133 semantic marks).
+/// Returning `vanilla` exits with status `2` so the user's native shell prompt (e.g. Omarchy
+/// Starship) remains completely untouched.
+namespace selene
+
+pub const DEFAULT_PROMPT_THEME: str = "darkblood"
+
+/// Normalizes a prompt style identifier to one of the 5 supported built-in styles.
+pub fn normalize_prompt_theme(raw: str) -> str {
+    let s: str = raw.trim()
+    if s == "darkblood" || s == "minimal" || s == "powerline" || s == "robbyrussell" || s == "vanilla" {
+        return move s
+    }
+    DEFAULT_PROMPT_THEME
+}
+
+/// Returns the XDG data file storing the live active prompt style (`~/.local/share/selene/prompt-theme`).
+pub fn prompt_theme_file_path(home: str) -> str needs { std.sys.Env } {
+    let data_home: str = xdg_dir("XDG_DATA_HOME", home, ".local/share")
+    if data_home.len() == 0u64 { return "" }
+    std.path.join(data_home, "selene/prompt-theme")
+}
+
+/// Persists the active prompt style so running shells pick it up on the very next prompt.
+pub fn write_prompt_theme_file(home: str, style: str) needs { std.sys.Env, std.sys.Fs } {
+    let path: str = prompt_theme_file_path(home)
+    if path.len() == 0u64 { return }
+    ensure_parent_dir(path)
+    let clean: str = normalize_prompt_theme(style)
+    clean.push("\n")
+    let _ = try { std.sys.write_text(path, clean)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+}
+
+/// Shell target for non-printing escape delimiters (`\[...\]` for Bash, `%{...%}` for Zsh).
+@derive(Copy, Eq, Hash, Show)
+pub enum PromptShell {
+    Bash,
+    Zsh,
+    Raw,
+}
+
+/// All inputs required to render one prompt cleanly and deterministically (pure & unit-testable).
+@derive(Eq, Show)
+pub struct PromptContext {
+    style: str,
+    shell: PromptShell,
+    user: str,
+    host: str,
+    cwd: str,
+    home: str,
+    git_branch: str,
+    exit_status: i64,
+}
+
+priv fn push_np(mut out: str, shell: PromptShell, seq: str) {
+    match shell {
+        .Bash => {
+            out.push("\x01")
+            out.push(seq)
+            out.push("\x02")
+        }
+        .Zsh => {
+            out.push("%{")
+            out.push(seq)
+            out.push("%}")
+        }
+        .Raw => out.push(seq),
+    }
+}
+
+/// Escapes `%` in Zsh literal text so directory or branch names containing `%` never trigger expansion.
+priv fn push_literal(mut out: str, shell: PromptShell, text: str) {
+    if !(shell == PromptShell.Zsh) {
+        out.push(text)
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        if text.byte(i) == 37u8 {
+            out.push("%%")
+            i += 1u64
+        } else {
+            let next: u64 = i + 1u64
+            while next < n && text.byte(next) != 37u8 {
+                next += 1u64
+            }
+            out.push(text[i..next])
+            i = next
+        }
+    }
+}
+
+priv fn cwd_basename(cwd: str, home: str) -> str {
+    if home.len() > 0u64 && cwd == home { return "~" }
+    if cwd == "/" || cwd.len() == 0u64 { return "/" }
+    let parts: Vec<str> = cwd.split("/")
+    let i: u64 = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if parts[i].len() > 0u64 { return parts[i].clone() }
+    }
+    "/"
+}
+
+priv fn push_osc_prelude(mut out: str, ctx: PromptContext) {
+    if ctx.cwd.len() > 0u64 {
+        let osc7: str = "\x1b]7;file://"
+        osc7.push(ctx.host)
+        osc7.push(ctx.cwd)
+        osc7.push("\x07")
+        push_np(mut out, ctx.shell, osc7)
+    }
+    push_np(mut out, ctx.shell, "\x1b]133;A\x07")
+}
+
+/// Renders one prompt string for `ctx`. Returns `.None` when `ctx.style == "vanilla"` so the
+/// shell bridge leaves the user's native prompt (e.g. Omarchy Starship) completely untouched.
+pub fn render_prompt(ctx: PromptContext) -> Option<str> {
+    let style: str = normalize_prompt_theme(ctx.style)
+    if style == "vanilla" {
+        return .None
+    }
+    let ok: bool = ctx.exit_status == 0i64
+    let short_cwd: str = shorten_cwd_for_status(ctx.cwd, ctx.home)
+    let out: str = ""
+    push_osc_prelude(mut out, ctx)
+
+    if style == "darkblood" {
+        // Classic two-line Darkblood prompt in ANSI 16-color palette (follows Omarchy dark/light live)
+        let frame_c: str = if ok { "\x1b[31m" } else { "\x1b[1;31m" }
+        push_np(mut out, ctx.shell, frame_c)
+        out.push("┌[")
+        push_np(mut out, ctx.shell, "\x1b[0;37m")
+        push_literal(mut out, ctx.shell, ctx.user)
+        push_np(mut out, ctx.shell, "\x1b[31m")
+        out.push("@")
+        push_np(mut out, ctx.shell, "\x1b[0;37m")
+        push_literal(mut out, ctx.shell, ctx.host)
+        push_np(mut out, ctx.shell, frame_c)
+        out.push("]")
+        if ctx.git_branch.len() > 0u64 {
+            out.push(" [")
+            push_np(mut out, ctx.shell, "\x1b[36m")
+            out.push(" ")
+            push_np(mut out, ctx.shell, "\x1b[32m")
+            push_literal(mut out, ctx.shell, ctx.git_branch)
+            push_np(mut out, ctx.shell, frame_c)
+            out.push("]")
+        }
+        if !ok {
+            out.push(" [")
+            push_np(mut out, ctx.shell, "\x1b[1;31m")
+            out.push("✗ ")
+            let ec_str: str = ""
+            std.text.push_i64(mut ec_str, ctx.exit_status)
+            out.push(ec_str)
+            push_np(mut out, ctx.shell, frame_c)
+            out.push("]")
+        }
+        out.push("\n└[")
+        push_np(mut out, ctx.shell, "\x1b[1;37m")
+        push_literal(mut out, ctx.shell, short_cwd)
+        push_np(mut out, ctx.shell, frame_c)
+        out.push("]>")
+        push_np(mut out, ctx.shell, "\x1b[0m")
+        out.push(" ")
+    } else if style == "minimal" {
+        push_np(mut out, ctx.shell, "\x1b[1;36m")
+        push_literal(mut out, ctx.shell, short_cwd)
+        if ctx.git_branch.len() > 0u64 {
+            push_np(mut out, ctx.shell, "\x1b[90m")
+            out.push(" (")
+            push_np(mut out, ctx.shell, "\x1b[35m")
+            push_literal(mut out, ctx.shell, ctx.git_branch)
+            push_np(mut out, ctx.shell, "\x1b[90m")
+            out.push(")")
+        }
+        out.push(" ")
+        push_np(mut out, ctx.shell, if ok { "\x1b[1;32m" } else { "\x1b[1;31m" })
+        out.push("❯")
+        push_np(mut out, ctx.shell, "\x1b[0m")
+        out.push(" ")
+    } else if style == "powerline" {
+        // Bold segmented Powerline pills in ANSI 16-color palette
+        push_np(mut out, ctx.shell, "\x1b[44;30;1m")
+        out.push(" ")
+        push_literal(mut out, ctx.shell, short_cwd)
+        out.push(" ")
+        if ctx.git_branch.len() > 0u64 {
+            push_np(mut out, ctx.shell, "\x1b[0;34;45m")
+            out.push("")
+            push_np(mut out, ctx.shell, "\x1b[45;30;1m")
+            out.push("  ")
+            push_literal(mut out, ctx.shell, ctx.git_branch)
+            out.push(" ")
+            push_np(mut out, ctx.shell, "\x1b[0;35m")
+            out.push("")
+        } else {
+            push_np(mut out, ctx.shell, "\x1b[0;34m")
+            out.push("")
+        }
+        push_np(mut out, ctx.shell, if ok { "\x1b[0;1;32m" } else { "\x1b[0;1;31m" })
+        out.push(" ❯")
+        push_np(mut out, ctx.shell, "\x1b[0m")
+        out.push(" ")
+    } else {
+        // robbyrussell — classic Oh-My-Zsh default
+        push_np(mut out, ctx.shell, if ok { "\x1b[1;32m" } else { "\x1b[1;31m" })
+        out.push("➜")
+        push_np(mut out, ctx.shell, "\x1b[0m")
+        out.push("  ")
+        push_np(mut out, ctx.shell, "\x1b[1;36m")
+        push_literal(mut out, ctx.shell, cwd_basename(ctx.cwd, ctx.home))
+        if ctx.git_branch.len() > 0u64 {
+            out.push(" ")
+            push_np(mut out, ctx.shell, "\x1b[1;34m")
+            out.push("git:(")
+            push_np(mut out, ctx.shell, "\x1b[1;31m")
+            push_literal(mut out, ctx.shell, ctx.git_branch)
+            push_np(mut out, ctx.shell, "\x1b[1;34m")
+            out.push(")")
+        }
+        push_np(mut out, ctx.shell, "\x1b[0m")
+        out.push(" ")
+    }
+
+    push_np(mut out, ctx.shell, "\x1b]133;B\x07")
+    .Some(move out)
+}
+
+priv fn read_system_hostname() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOSTNAME") is .Some(h) {
+        let trimmed: str = h.trim()
+        if trimmed.len() > 0u64 { return move trimmed }
+    }
+    if read_optional_text("/etc/hostname") is .Some(h) {
+        let trimmed: str = h.trim()
+        if trimmed.len() > 0u64 { return move trimmed }
+    }
+    "arch"
+}
+
+/// Fast CLI entry point for `selene prompt [--shell bash|zsh|raw] [--status N] [--style NAME]`.
+/// Exits `0` after writing the prompt to stdout, or `2` when the active style is `vanilla`.
+pub fn run_prompt_subcommand(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let shell: PromptShell = PromptShell.Raw
+    let status: i64 = 0i64
+    let style_override: str = ""
+    let i: u64 = 0u64
+    while i < args.len {
+        let a: str = args[i]
+        if a == "--shell" && i + 1u64 < args.len {
+            let sh: str = args[i + 1u64]
+            if sh == "bash" { shell = PromptShell.Bash }
+            else if sh == "zsh" { shell = PromptShell.Zsh }
+            else { shell = PromptShell.Raw }
+            i += 2u64
+            continue
+        }
+        if a == "--status" && i + 1u64 < args.len {
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(args[i + 1u64])?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(ec) { status = ec }
+            i += 2u64
+            continue
+        }
+        if a == "--style" && i + 1u64 < args.len {
+            style_override = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let style: str = if style_override.len() > 0u64 {
+        normalize_prompt_theme(style_override)
+    } else {
+        let path: str = prompt_theme_file_path(home)
+        match read_optional_text(path) {
+            .Some(txt) => normalize_prompt_theme(txt),
+            .None => DEFAULT_PROMPT_THEME,
+        }
+    }
+    if style == "vanilla" {
+        return 2u8
+    }
+
+    let cwd: str = std.sys.Env.var("PWD") ?? home.clone()
+    let user: str = std.sys.Env.var("USER") ?? "user"
+    let host: str = read_system_hostname()
+    let branch: str = read_git_branch(cwd)
+    let ctx: PromptContext = PromptContext {
+        style: move style,
+        shell,
+        user: move user,
+        host: move host,
+        cwd: move cwd,
+        home: move home,
+        git_branch: move branch,
+        exit_status: status,
+    }
+    match render_prompt(ctx) {
+        .Some(prompt_str) => {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(prompt_str).view_of())?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+            0u8
+        }
+        .None => 2u8,
+    }
+}
+
+/// Minimal 14-line Bash bridge: sources `~/.bashrc` (preserving Omarchy aliases, PATH & Starship),
+/// captures `$?` before existing hooks, and appends `_selene_post` AFTER `PROMPT_COMMAND` so
+/// compiled `selene prompt` renders active styles cleanly and yields to Starship in `vanilla` mode.
+pub fn bash_prompt_bridge_script() -> str {
+    r#"# Selene native prompt bridge (rendering runs natively in `selene prompt`)
+[[ -r "$HOME/.bashrc" ]] && source "$HOME/.bashrc"
+_selene_pre() { _SELENE_EC=$?; }
+_selene_post() {
+  local _ec="${_SELENE_EC:-0}"
+  local _bin="${SELENE_BIN:-selene}"
+  local _out
+  if _out="$("$_bin" prompt --shell bash --status "$_ec" 2>/dev/null)"; then
+    if [[ -z "${_SELENE_ORIG_PS1+x}" ]]; then _SELENE_ORIG_PS1="$PS1"; fi
+    PS1="$_out"
+    _SELENE_LAST_PS1="$_out"
+  elif [[ -n "${_SELENE_ORIG_PS1+x}" && "$PS1" == "${_SELENE_LAST_PS1-}" ]]; then
+    PS1="$_SELENE_ORIG_PS1"
+  fi
+}
+if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+  PROMPT_COMMAND=(_selene_pre "${PROMPT_COMMAND[@]}" _selene_post)
+else
+  PROMPT_COMMAND="_selene_pre${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _selene_post"
+fi
+"#
+}
+
+/// Minimal Zsh bridge via temporary `ZDOTDIR`: restores user's `ZDOTDIR`, sources `.zshrc`, and
+/// appends `_selene_post` to `precmd_functions` so `selene prompt` renders active styles cleanly.
+pub fn zsh_prompt_bridge_script() -> str {
+    r#"# Selene native prompt bridge (rendering runs natively in `selene prompt`)
+if [[ -n "${_SELENE_ORIG_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$_SELENE_ORIG_ZDOTDIR"
+  unset _SELENE_ORIG_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+[[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]] && source "${ZDOTDIR:-$HOME}/.zshrc"
+_selene_post() {
+  local _ec=$?
+  local _bin="${SELENE_BIN:-selene}"
+  local _out
+  if _out="$("$_bin" prompt --shell zsh --status "$_ec" 2>/dev/null)"; then
+    if [[ -z "${_SELENE_ORIG_PROMPT+x}" ]]; then _SELENE_ORIG_PROMPT="$PROMPT"; fi
+    PROMPT="$_out"
+    _SELENE_LAST_PROMPT="$_out"
+  elif [[ -n "${_SELENE_ORIG_PROMPT+x}" && "$PROMPT" == "${_SELENE_LAST_PROMPT-}" ]]; then
+    PROMPT="$_SELENE_ORIG_PROMPT"
+  fi
+}
+precmd_functions+=(_selene_post)
+"#
+}
+
+/// Resolves the shell invocation `(program, args, extra_env)` for spawning a pane.
+/// In `--vanilla` mode or when running a custom `-e` command, spawns the shell directly untouched.
+/// For interactive `bash` / `zsh`, wires the tiny ~14-line bridge that calls `selene prompt`.
+pub fn prepare_shell_launch(
+    cfg: SeleneConfig,
+    home: str,
+    selene_bin: str,
+) -> (str, Vec<str>, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } {
+    let extra_env: Vec<(str, str)> = [
+        ("TERM_PROGRAM", "Selene"),
+        ("TERM_PROGRAM_VERSION", SELENE_VERSION),
+    ]
+    if selene_bin.len() > 0u64 {
+        extra_env.push(("SELENE_BIN", selene_bin.clone()))
+    }
+    if cfg.vanilla || cfg.shell_args.len() > 0u64 {
+        let args: Vec<str> = []
+        let i: u64 = 0u64
+        while i < cfg.shell_args.len() {
+            args.push(cfg.shell_args[i].clone())
+            i += 1u64
+        }
+        return (cfg.shell.clone(), move args, move extra_env)
+    }
+
+    let data_home: str = xdg_dir("XDG_DATA_HOME", home, ".local/share")
+    if data_home.len() == 0u64 {
+        return (cfg.shell.clone(), [], move extra_env)
+    }
+    let sh_base: str = cwd_basename(cfg.shell, "")
+    if sh_base == "bash" {
+        let rc_path: str = std.path.join(data_home, "selene/bridge.bash")
+        ensure_parent_dir(rc_path)
+        let ok: bool = try {
+            std.sys.write_text(rc_path, bash_prompt_bridge_script())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return (cfg.shell.clone(), ["--rcfile", move rc_path], move extra_env)
+        }
+    } else if sh_base == "zsh" {
+        let zdir: str = std.path.join(data_home, "selene/zdotdir")
+        let rc_path: str = std.path.join(zdir, ".zshrc")
+        ensure_parent_dir(rc_path)
+        let ok: bool = try {
+            std.sys.write_text(rc_path, zsh_prompt_bridge_script())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            if std.sys.Env.var("ZDOTDIR") is .Some(orig_zd) {
+                extra_env.push(("_SELENE_ORIG_ZDOTDIR", move orig_zd))
+            }
+            extra_env.push(("ZDOTDIR", move zdir))
+            return (cfg.shell.clone(), [], move extra_env)
+        }
+    }
+    (cfg.shell.clone(), [], move extra_env)
+}

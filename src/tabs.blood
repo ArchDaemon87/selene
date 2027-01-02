@@ -3,8 +3,10 @@
 namespace selene
 
 pub const TAB_BAR_HEIGHT_PT: f32 = 34.0
+pub const STATUS_BAR_HEIGHT_PT: f32 = 24.0
 pub const TAB_MIN_WIDTH_PT: f32 = 120.0
 pub const TAB_MAX_WIDTH_PT: f32 = 220.0
+pub const TAB_GAP_PT: f32 = 4.0
 pub const TAB_NEW_BTN_W_PT: f32 = 34.0
 pub const TAB_CLOSE_W_PT: f32 = 22.0
 pub const TOAST_DURATION_NS: u64 = 2_000_000_000u64
@@ -17,6 +19,7 @@ pub const UNFOCUSED_DIM_ALPHA: f32 = 0.16
 pub enum SeleneShortcut {
     OpenPalette,
     OpenHistory,
+    OpenFuzzySearch,
     NewTab,
     CloseTab,
     NextTab,
@@ -62,9 +65,12 @@ pub struct PaneSlot {
     tracker: ui.terminal.InputTracker,
     title: str,
     cwd: str,
+    git_branch: str,
     exited: bool,
+    reaped: bool,
     exit_code: Option<u32>,
     bell_until_ns: u64,
+    typed_buf: str,
     ghost: Option<GhostSuggestion>,
     dismissed_prefix: str,
 }
@@ -82,6 +88,8 @@ pub struct Tab {
 pub struct SeleneApp {
     config: SeleneConfig,
     theme: SeleneTheme,
+    home_dir: str,
+    selene_bin: str,
     last_colors_raw: str,
     last_shell_raw: str,
     last_theme_check_ns: u64,
@@ -118,16 +126,23 @@ pub fn tab_bar_height(mode: TabBarMode, tab_count: u64) -> f32 {
     if tab_bar_visible(mode, tab_count) { TAB_BAR_HEIGHT_PT } else { 0.0 }
 }
 
+/// Vertical height in logical points occupied by the bottom native GPU status bar.
+pub fn status_bar_height(enabled: bool) -> f32 {
+    if enabled { STATUS_BAR_HEIGHT_PT } else { 0.0 }
+}
+
 /// Computes the drawable height in logical points left for the terminal viewport.
-pub fn terminal_viewport_height(window_h: f32, mode: TabBarMode, tab_count: u64) -> f32 {
-    let avail: f32 = window_h - tab_bar_height(mode, tab_count)
+pub fn terminal_viewport_height(window_h: f32, mode: TabBarMode, tab_count: u64, status_bar: bool) -> f32 {
+    let avail: f32 = window_h - tab_bar_height(mode, tab_count) - status_bar_height(status_bar)
     if avail < 16.0 { 16.0 } else { avail }
 }
 
-/// Width in logical points for each tab pill inside a tab bar of total width `bar_w`.
+/// Width in logical points for each tab pill inside a tab bar of total width `bar_w`
+/// (accounting for the `TAB_GAP_PT` gaps between pills and before the `+` button).
 pub fn tab_slot_width(bar_w: f32, tab_count: u64) -> f32 {
     if tab_count == 0u64 { return TAB_MAX_WIDTH_PT }
-    let usable: f32 = bar_w - TAB_NEW_BTN_W_PT - 16.0
+    let gaps: f32 = TAB_GAP_PT * tab_count.to_f32()
+    let usable: f32 = bar_w - TAB_NEW_BTN_W_PT - 16.0 - gaps
     if usable <= TAB_MIN_WIDTH_PT { return TAB_MIN_WIDTH_PT }
     let each: f32 = usable / tab_count.to_f32()
     if each > TAB_MAX_WIDTH_PT { TAB_MAX_WIDTH_PT }
@@ -135,7 +150,7 @@ pub fn tab_slot_width(bar_w: f32, tab_count: u64) -> f32 {
     else { each }
 }
 
-/// Hit-tests a click at `(x, y)` against the top tab bar.
+/// Hit-tests a click at `(x, y)` against the top tab bar (matching `draw_tab_bar`'s exact stride).
 pub fn hit_test_tab_bar(
     x: f32,
     y: f32,
@@ -148,22 +163,34 @@ pub fn hit_test_tab_bar(
         return TabBarHit.None
     }
     let slot_w: f32 = tab_slot_width(window_w, tab_count)
-    let tabs_end_x: f32 = 6.0 + slot_w * tab_count.to_f32()
-    if x >= 6.0 && x < tabs_end_x && tab_count > 0u64 {
+    let stride: f32 = slot_w + TAB_GAP_PT
+    let plus_x: f32 = 6.0 + stride * tab_count.to_f32()
+    if x >= 6.0 && x < plus_x && tab_count > 0u64 {
         let rel_x: f32 = x - 6.0
-        let idx: u64 = (rel_x / slot_w).to_u64()
+        let idx: u64 = (rel_x / stride).to_u64()
         if idx < tab_count {
-            let local_x: f32 = rel_x - idx.to_f32() * slot_w
+            let local_x: f32 = rel_x - idx.to_f32() * stride
+            if local_x >= slot_w {
+                return TabBarHit.None
+            }
             if local_x >= slot_w - TAB_CLOSE_W_PT {
                 return TabBarHit.CloseTab(idx)
             }
             return TabBarHit.SelectTab(idx)
         }
     }
-    if x >= tabs_end_x && x <= tabs_end_x + TAB_NEW_BTN_W_PT {
+    if x >= plus_x && x <= plus_x + TAB_NEW_BTN_W_PT {
         return TabBarHit.NewTab
     }
     TabBarHit.None
+}
+
+/// Active scrollback search mode (`Fuzzy` opens Selene's Fuzzy Scrollback Search;
+/// `Exact` lets `Ctrl+Shift+F` fall through to `ui.terminal`'s literal substring Find bar).
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchMode {
+    Exact,
+    Fuzzy,
 }
 
 /// Matches Selene window/tab/split/overlay shortcuts on Linux/Other host events.
@@ -171,34 +198,31 @@ pub fn match_selene_shortcut(
     code: i32,
     mods: vt.KeyMods,
     overlay_open: bool,
+    search_mode: SearchMode = SearchMode.Fuzzy,
 ) -> Option<SeleneShortcut> {
     if overlay_open {
         return .None
     }
-    // Ctrl+R opens Selene's built-in fuzzy command history picker
     if mods.ctrl && !mods.shift && !mods.alt && !mods.super_key && (code == 114i32 || code == 82i32) {
         return .Some(SeleneShortcut.OpenHistory)
     }
-    // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs
     if code == ui.engine.HOST_KEY_TAB && mods.ctrl && !mods.alt && !mods.super_key {
         return if mods.shift { .Some(SeleneShortcut.PrevTab) } else { .Some(SeleneShortcut.NextTab) }
     }
-    // Alt+1..9 jump directly to tab 0..8
     if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key && code >= 49i32 && code <= 57i32 {
         return .Some(SeleneShortcut.SelectTab((code - 49i32).to_u64()))
     }
-    // Alt+Arrows navigate split panes directionally
     if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key {
         if code == ui.engine.HOST_KEY_LEFT { return .Some(SeleneShortcut.FocusPane(FocusDir.Left)) }
         if code == ui.engine.HOST_KEY_RIGHT { return .Some(SeleneShortcut.FocusPane(FocusDir.Right)) }
         if code == ui.engine.HOST_KEY_UP { return .Some(SeleneShortcut.FocusPane(FocusDir.Up)) }
         if code == ui.engine.HOST_KEY_DOWN { return .Some(SeleneShortcut.FocusPane(FocusDir.Down)) }
     }
-    // Ctrl+Shift+<key> actions (standard Linux terminal convention)
     if mods.ctrl && mods.shift && !mods.alt && !mods.super_key {
         if code == ui.engine.HOST_KEY_UP { return .Some(SeleneShortcut.JumpPromptPrev) }
         if code == ui.engine.HOST_KEY_DOWN { return .Some(SeleneShortcut.JumpPromptNext) }
         let lower: i32 = if code >= 65i32 && code <= 90i32 { code + 32i32 } else { code }
+        if lower == 102i32 && search_mode == SearchMode.Fuzzy { return .Some(SeleneShortcut.OpenFuzzySearch) } // F
         if lower == 112i32 { return .Some(SeleneShortcut.OpenPalette) }   // P
         if lower == 116i32 { return .Some(SeleneShortcut.NewTab) }        // T
         if lower == 119i32 { return .Some(SeleneShortcut.CloseTab) }      // W
@@ -209,7 +233,6 @@ pub fn match_selene_shortcut(
         if lower == 114i32 { return .Some(SeleneShortcut.ReloadTheme) }   // R
         if lower == 98i32  { return .Some(SeleneShortcut.ToggleTabBar) }  // B
     }
-    // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
     if mods.ctrl && !mods.alt && !mods.super_key {
         if code == 61i32 || code == 43i32 { return .Some(SeleneShortcut.ZoomIn) }
         if code == 45i32 || code == 95i32 { return .Some(SeleneShortcut.ZoomOut) }
@@ -287,7 +310,7 @@ pub fn make_pane(
     pane.bold_italic_face = faces.bold_italic
     pane.cursor_blink_enabled = cfg.cursor_blink
     pane.copy_on_select = cfg.copy_on_select
-    pane.bg_alpha = cfg.bg_alpha
+    pane.bg_alpha = 1.0
     pane.set_custom_theme(clone_term_theme(theme.term), theme.kind)
     pane.set_metrics(metrics, font_pt_to_render_px(font_size_pt))
     let dummy: Vec<ui.terminal.PaneAction> = []
@@ -333,6 +356,17 @@ pub fn Tab.has_bell(tab: Tab, now_ns: u64) -> bool {
     false
 }
 
+/// Flushes deferred terminal snapshots for all visible panes in `tab`.
+pub fn Tab.flush_visible_snapshots(mut tab: Tab) {
+    let i: u64 = 0u64
+    while i < tab.panes.len() {
+        if !tab.zoomed || tab.panes[i].id == tab.active_pane_id {
+            tab.panes[i].pane.flush_snapshot()
+        }
+        i += 1u64
+    }
+}
+
 /// Finds `(tab_idx, pane_idx)` across the entire app for a given stable `pane_id`.
 pub fn SeleneApp.find_pane(app: SeleneApp, pane_id: u64) -> Option<(u64, u64)> {
     let ti: u64 = 0u64
@@ -354,11 +388,11 @@ pub fn SeleneApp.active_coords(app: SeleneApp) -> Option<(u64, u64)> {
     }
 }
 
-/// Computes visible split pane rects & dividers for tab `tab_idx` in window coordinates.
-pub fn SeleneApp.tab_layout(app: SeleneApp, tab_idx: u64) -> (Vec<PaneRect>, Vec<DividerRect>) {
-    if tab_idx >= app.tabs.len() { return ([], []) }
+/// Computes visible split pane rects for tab `tab_idx` in window coordinates.
+pub fn SeleneApp.tab_layout(app: SeleneApp, tab_idx: u64) -> Vec<PaneRect> {
+    if tab_idx >= app.tabs.len() { return [] }
     let bar_h: f32 = tab_bar_height(app.config.tab_bar, app.tabs.len())
-    let vp_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len())
+    let vp_h: f32 = terminal_viewport_height(app.view_h, app.config.tab_bar, app.tabs.len(), app.config.status_bar)
     let zoomed_id: Option<u64> = if app.tabs[tab_idx].zoomed && app.tabs[tab_idx].panes.len() > 1u64 {
         .Some(app.tabs[tab_idx].active_pane_id)
     } else {
@@ -419,7 +453,7 @@ pub fn SeleneApp.apply_live_pane_prefs(mut app: SeleneApp, now_ns: u64) {
     while ti < app.tabs.len() {
         let pi: u64 = 0u64
         while pi < app.tabs[ti].panes.len() {
-            app.tabs[ti].panes[pi].pane.bg_alpha = app.config.bg_alpha
+            app.tabs[ti].panes[pi].pane.bg_alpha = 1.0
             app.tabs[ti].panes[pi].pane.cursor_blink_enabled = app.config.cursor_blink
             app.tabs[ti].panes[pi].pane.copy_on_select = app.config.copy_on_select
             let dummy: Vec<ui.terminal.PaneAction> = []
@@ -468,7 +502,7 @@ pub fn SeleneApp.apply_metrics(
     }
 }
 
-/// Switches the active tab index, clamping safely and updating focus visuals.
+/// Switches the active tab index, flushing any deferred background snapshots and updating focus.
 pub fn SeleneApp.focus_tab(mut app: SeleneApp, idx: u64, now_ns: u64) -> bool {
     if app.tabs.len() == 0u64 || idx >= app.tabs.len() || idx == app.active {
         return false
@@ -477,6 +511,7 @@ pub fn SeleneApp.focus_tab(mut app: SeleneApp, idx: u64, now_ns: u64) -> bool {
     if app.tabs[idx].active_pane_index() is .Some(pi) {
         app.tabs[idx].panes[pi].bell_until_ns = 0u64
     }
+    app.tabs[idx].flush_visible_snapshots()
     app.sync_pane_focus_visuals(now_ns)
     true
 }
@@ -515,24 +550,51 @@ pub fn SeleneApp.next_tab_cwd(app: SeleneApp) -> str {
     app.config.cwd.clone()
 }
 
-/// Recomputes the inline ghost autosuggestion for the currently focused pane.
+/// Scrolls `pane` smoothly so `target_abs_row` is centered near the upper third of the viewport,
+/// highlights that line so the user's eye lands on it, and flushes the snapshot immediately.
+pub fn scroll_pane_to_abs_row(mut pane: ui.terminal.PaneState, target_abs_row: u64) {
+    if !pane.term.is_alt_screen() {
+        let sb: u64 = pane.term.scrollback_len()
+        let rows: u64 = pane.term.rows()
+        let margin: u64 = rows / 3u64
+        let desired_top: u64 = if target_abs_row > margin { target_abs_row - margin } else { 0u64 }
+        let want_offset: u64 = if desired_top >= sb { 0u64 } else { sb - desired_top }
+        let cur: u64 = pane.term.viewport_offset()
+        if want_offset != cur {
+            let delta: i64 = if want_offset > cur {
+                (want_offset - cur).to_i64()
+            } else {
+                0i64 - (cur - want_offset).to_i64()
+            }
+            pane.term.scroll(vt.ScrollTarget.Delta(delta))
+        }
+    }
+    let pt: vt.AbsPoint = vt.AbsPoint.new(target_abs_row, 0u64)
+    let sel: vt.Selection = vt.Selection { anchor: pt, focus: pt, kind: vt.SelectionKind.Line }
+    pane.selection = .Some(sel)
+    pane.term.set_selection(sel)
+    pane.dirty = true
+    pane.flush_snapshot()
+}
+
+/// Recomputes the inline ghost autosuggestion for the focused pane from `typed_buf`.
 pub fn SeleneApp.refresh_active_ghost(mut app: SeleneApp) -> bool {
     let .Some((ti, pi)) = app.active_coords() else { return false }
     let modal_open: bool = !(app.overlay is SeleneOverlay.None)
-    let next: Option<GhostSuggestion> = if !modal_open && app.config.zsh_autosuggestions && !app.config.demo && !app.tabs[ti].panes[pi].exited {
-        compute_ghost_suggestion(app.tabs[ti].panes[pi].pane, app.history, app.tabs[ti].panes[pi].dismissed_prefix)
-    } else {
-        .None
+    if modal_open || !app.config.autosuggestions || app.config.demo || app.tabs[ti].panes[pi].exited {
+        let had: bool = app.tabs[ti].panes[pi].ghost is .Some(_)
+        app.tabs[ti].panes[pi].ghost = .None
+        return had
     }
-    if app.tabs[ti].panes[pi].dismissed_prefix.len() > 0u64 {
-        let cur_prefix: str = match extract_prompt_input(app.tabs[ti].panes[pi].pane) {
-            .Some((_, _, p)) => move p,
-            .None => "",
-        }
-        if cur_prefix != app.tabs[ti].panes[pi].dismissed_prefix {
-            app.tabs[ti].panes[pi].dismissed_prefix = ""
-        }
+    if app.tabs[ti].panes[pi].dismissed_prefix.len() > 0u64 && app.tabs[ti].panes[pi].typed_buf != app.tabs[ti].panes[pi].dismissed_prefix {
+        app.tabs[ti].panes[pi].dismissed_prefix = ""
     }
+    let next: Option<GhostSuggestion> = compute_ghost_from_typed(
+        app.tabs[ti].panes[pi].pane,
+        app.tabs[ti].panes[pi].typed_buf,
+        app.history,
+        app.tabs[ti].panes[pi].dismissed_prefix,
+    )
     let changed: bool = app.tabs[ti].panes[pi].ghost != next
     app.tabs[ti].panes[pi].ghost = move next
     changed

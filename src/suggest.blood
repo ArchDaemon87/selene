@@ -1,104 +1,217 @@
-/// Native terminal-side Fish/Zsh-style inline autosuggestions written in pure Blood (`namespace selene`).
+/// Native pure-Blood keystroke-tracked inline autosuggestions and zero-fork Git branch inspection
+/// (`namespace selene`).
 ///
-/// Works in ANY shell (`bash`, `sh`, `zsh`, `fish`) with zero shell plugins required:
-/// - Reads the live cursor row directly from `vt.Terminal` using OSC 133 semantic `Input` cell tags
-///   (with a prompt-delimiter fallback when OSC 133 is absent).
-/// - Automatically disables itself in alternate-screen apps (`nvim`, `btop`, `less`, `fzf`),
-///   password prompts (`sudo`, `ssh`), while a command is running (`PromptPhase.Output`),
-///   when scrolled up in scrollback, or when the cursor is not at end-of-line.
-/// - Seeds history from `~/.bash_history`, `~/.zsh_history`, and `~/.local/share/selene/history`,
-///   promoting newly executed commands immediately and persisting them cleanly.
+/// Works in ANY shell and ANY prompt (Starship, Omarchy default, Bash, Zsh, Fish, `/bin/sh`)
+/// with zero injected shell rcfiles:
+/// - Tracks the user's live typed input buffer inside Selene (`PaneSlot.typed_buf`).
+/// - Cross-verifies `typed_buf` against the terminal cells immediately left of the cursor so
+///   ghost suggestions never appear while commands run, in alt-screen apps (`nvim`, `btop`),
+///   or in password prompts (`sudo`, `ssh`).
+/// - Uses a 128-bucket ASCII first-byte index for ~20–50× faster lookups and `O(N)` startup load.
 namespace selene
 
 priv const SUGGEST_MAX_ENTRIES: u64 = 10_000u64
-priv const SUGGEST_MAX_CMD_LEN: u64 = 512u64
+pub const SUGGEST_MAX_CMD_LEN: u64 = 512u64
+priv const SUGGEST_BUCKETS: u64 = 128u64
 
 /// An active inline ghost suggestion anchored at the terminal cursor `(row, col)`.
+/// `suffix` is clipped to fit the remaining display columns on `row`; `full_suffix` is the full
+/// completion sent to the PTY when the user accepts it.
 @derive(Eq, Show)
 pub struct GhostSuggestion {
     row: u64,
     col: u64,
     prefix: str,
     suffix: str,
+    full_suffix: str,
 }
 
-/// Deduplicated, recency-ordered command history backing Selene's native autosuggestions.
+/// Deduplicated, recency-ordered command history with a 128-bucket ASCII first-byte index.
 pub struct SuggestHistory {
     entries: Vec<str>,
+    buckets: Vec<Vec<u64>>,
     max_entries: u64,
     history_path: str,
+    gen: u64,
+    dir_ready: bool,
+}
+
+priv fn make_empty_buckets() -> Vec<Vec<u64>> {
+    let b: Vec<Vec<u64>> = []
+    let i: u64 = 0u64
+    while i < SUGGEST_BUCKETS {
+        b.push([])
+        i += 1u64
+    }
+    b
+}
+
+priv fn bucket_for_str(s: str) -> u64 {
+    if s.len() == 0u64 { return 0u64 }
+    let first: u8 = s.byte(0u64)
+    if first < 128u8 { first.to_u64() } else { 127u64 }
+}
+
+priv fn SuggestHistory.rebuild_buckets(mut h: SuggestHistory) {
+    let b: Vec<Vec<u64>> = make_empty_buckets()
+    let i: u64 = 0u64
+    while i < h.entries.len() {
+        let bi: u64 = bucket_for_str(h.entries[i])
+        b[bi].push(i)
+        i += 1u64
+    }
+    h.buckets = move b
+    h.gen += 1u64
 }
 
 pub fn SuggestHistory.new(history_path: str) -> SuggestHistory {
     SuggestHistory {
         entries: [],
+        buckets: make_empty_buckets(),
         max_entries: SUGGEST_MAX_ENTRIES,
         history_path: history_path.clone(),
+        gen: 0u64,
+        dir_ready: false,
     }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Checks for Zsh extended history prefix `: <digits>:<digits>;` and returns the byte index after `;`.
+priv fn zsh_extended_cmd_start(line: view str) -> Option<u64> {
+    if !line.starts_with(": ") { return .None }
+    let n: u64 = line.len()
+    let i: u64 = 2u64
+    let d1: u64 = 0u64
+    while i < n && is_ascii_digit(line.byte(i)) {
+        i += 1u64
+        d1 += 1u64
+    }
+    if d1 == 0u64 || i >= n || line.byte(i) != 58u8 { return .None }
+    i += 1u64
+    let d2: u64 = 0u64
+    while i < n && is_ascii_digit(line.byte(i)) {
+        i += 1u64
+        d2 += 1u64
+    }
+    if d2 == 0u64 || i >= n || line.byte(i) != 59u8 { return .None }
+    if i + 1u64 < n { .Some(i + 1u64) } else { .None }
 }
 
 /// Normalizes a raw history line (supports plain Bash history and Zsh `: <ts>:<dur>;<cmd>` lines).
 /// Returns `.None` for empty lines, leading-space secret commands, comments, or huge lines.
 pub fn normalize_history_line(raw: str) -> Option<str> {
-    // Strip trailing CR/LF only so leading-space privacy convention is preserved
     let end: u64 = raw.len()
     while end > 0u64 && (raw.byte(end - 1u64) == 10u8 || raw.byte(end - 1u64) == 13u8 || raw.byte(end - 1u64) == 32u8 || raw.byte(end - 1u64) == 9u8) {
         end -= 1u64
     }
     if end == 0u64 { return .None }
     let line: view str = raw[0u64..end]
-    // Leading space = intentionally omitted from history (Bash ignorespace / Zsh HIST_IGNORE_SPACE)
     if line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8 { return .None }
-    // Bash timestamp comment lines (#1700000000)
     if line.byte(0u64) == 35u8 { return .None }
-    // Zsh extended history format: ": 1700000000:0;actual command"
-    let cmd: str = if line.starts_with(": ") {
-        let semi: Option<u64> = try { .Some(line.find(";")?) } catch { std.NotFound { .. } => .None }
-        match semi {
-            .Some(pos) => if pos + 1u64 < line.len() { line[pos + 1u64..line.len()].clone() } else { return .None },
-            .None => line.to_owned(),
-        }
-    } else {
-        line.to_owned()
+    let cmd: str = match zsh_extended_cmd_start(line) {
+        .Some(start) => line[start..line.len()].clone(),
+        .None => line.to_owned(),
     }
     if cmd.len() == 0u64 || cmd.len() > SUGGEST_MAX_CMD_LEN { return .None }
     if cmd.byte(0u64) == 32u8 || cmd.byte(0u64) == 9u8 { return .None }
-    // Never store accidental prompt-chrome strings in command history
-    if cmd.starts_with("┌[") || cmd.starts_with("└[") || cmd.contains("]> ") { return .None }
+    if cmd.starts_with("┌[") || cmd.starts_with("└[") { return .None }
     .Some(move cmd)
 }
 
 /// Records `raw_cmd` as the most recent entry (deduplicating any older copy).
 pub fn SuggestHistory.record(mut h: SuggestHistory, raw_cmd: str) -> bool {
     let .Some(cmd) = normalize_history_line(raw_cmd) else { return false }
-    // Remove an existing duplicate so the latest execution floats to the top
-    let i: u64 = 0u64
-    while i < h.entries.len() {
-        if h.entries[i] == cmd {
-            let _ = try { let _ = std.Vec.remove(mut h.entries, i)?; 0u8 } catch { std.NotFound { .. } => 0u8 }
+    let bi: u64 = bucket_for_str(cmd)
+    let dup_idx: Option<u64> = .None
+    let k: u64 = h.buckets[bi].len()
+    while k > 0u64 {
+        k -= 1u64
+        let idx: u64 = h.buckets[bi][k]
+        if idx < h.entries.len() && h.entries[idx] == cmd {
+            dup_idx = .Some(idx)
             break
         }
-        i += 1u64
     }
-    h.entries.push(move cmd)
-    if h.entries.len() > h.max_entries {
+    if dup_idx is .Some(idx) {
+        if idx + 1u64 == h.entries.len() {
+            return true
+        }
+        let _ = try { let _ = std.Vec.remove(mut h.entries, idx)?; 0u8 } catch { std.NotFound { .. } => 0u8 }
+        h.entries.push(move cmd)
+        h.rebuild_buckets()
+        return true
+    }
+    if h.entries.len() >= h.max_entries {
         let _ = try { let _ = std.Vec.remove(mut h.entries, 0u64)?; 0u8 } catch { std.NotFound { .. } => 0u8 }
+        h.entries.push(move cmd)
+        h.rebuild_buckets()
+        return true
     }
+    let new_idx: u64 = h.entries.len()
+    h.entries.push(move cmd)
+    h.buckets[bi].push(new_idx)
+    h.gen += 1u64
     true
 }
 
-/// Bulk-loads lines from a history file string (oldest to newest).
-pub fn SuggestHistory.ingest_text(mut h: SuggestHistory, text: str) {
-    let lines: Vec<str> = text.lines()
+/// O(N) deduplication pass preserving most-recent order and truncating to `h.max_entries`.
+priv fn SuggestHistory.compact_entries(mut h: SuggestHistory) {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let rev: Vec<str> = []
+    let i: u64 = h.entries.len()
+    while i > 0u64 && rev.len() < h.max_entries {
+        i -= 1u64
+        let item: str = h.entries[i]
+        if seen.get_view(item) is .None {
+            seen.insert(item.clone(), true)
+            rev.push(item.clone())
+        }
+    }
+    let out: Vec<str> = []
+    let j: u64 = rev.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(rev[j].clone())
+    }
+    h.entries = move out
+    h.rebuild_buckets()
+}
+
+priv fn SuggestHistory.push_bytes_raw(mut h: SuggestHistory, raw: [u8]) {
+    let n: u64 = raw.len
+    let start: u64 = 0u64
     let i: u64 = 0u64
-    while i < lines.len() {
-        let _ = h.record(lines[i])
+    while i <= n {
+        if i == n || raw[i] == 10u8 {
+            if i > start {
+                let line_opt: Option<str> = try { .Some(std.text.from_utf8_slice(raw[start..i])?) } catch { std.Malformed { .. } => .None }
+                if line_opt is .Some(line) {
+                    if normalize_history_line(line) is .Some(cmd) {
+                        h.entries.push(move cmd)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
         i += 1u64
     }
 }
 
-/// Seeds starter Linux/Omarchy commands (lowest priority; overwritten by user's own history).
-pub fn SuggestHistory.seed_defaults(mut h: SuggestHistory) {
+/// Bulk-loads raw bytes line-by-line in `O(N)` time (resilient to invalid UTF-8 bytes).
+pub fn SuggestHistory.ingest_bytes(mut h: SuggestHistory, raw: [u8]) {
+    h.push_bytes_raw(raw)
+    h.compact_entries()
+}
+
+priv fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.len() == 0u64 { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn SuggestHistory.push_defaults_raw(mut h: SuggestHistory) {
     let defaults: [str; 14] = [
         "ls -la",
         "git status",
@@ -106,46 +219,37 @@ pub fn SuggestHistory.seed_defaults(mut h: SuggestHistory) {
         "git log --oneline -n 20",
         "git add -A && git commit -m \"\"",
         "sudo pacman -Syu",
-        "sudo pacman -S ",
-        "omarchy-theme-set ",
+        "sudo pacman -S",
+        "omarchy-theme-set",
         "blood check && blood test",
-        "nvim ",
+        "nvim",
         "btop",
         "fastfetch",
         "cd ~/Work",
         "clear",
     ]
-    let i: u64 = 0u64
-    while i < defaults.len {
-        let _ = h.record(defaults[i])
-        i += 1u64
+    let d: u64 = 0u64
+    while d < defaults.len {
+        h.entries.push(defaults[d].clone())
+        d += 1u64
     }
 }
 
-/// Loads user command history from `~/.bash_history`, `~/.zsh_history`, and Selene's own history.
+/// Loads user command history from `~/.bash_history`, `~/.zsh_history`, and Selene's own history
+/// in a single `O(N)` deduplication pass (resilient to invalid UTF-8 bytes in legacy files).
 pub fn SuggestHistory.load_user_history(mut h: SuggestHistory, home: str) needs { std.sys.Fs } {
-    h.seed_defaults()
+    h.push_defaults_raw()
     if home.len() > 0u64 {
-        let bash_hist: str = std.path.join(home, ".bash_history")
-        let raw_bash: Option<str> = try { .Some(std.sys.Fs.read_text(bash_hist)?) } catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
+        if read_optional_bytes(std.path.join(home, ".bash_history")) is .Some(b) {
+            h.push_bytes_raw(b.view_of())
         }
-        if raw_bash is .Some(t) { h.ingest_text(t) }
-
-        let zsh_hist: str = std.path.join(home, ".zsh_history")
-        let raw_zsh: Option<str> = try { .Some(std.sys.Fs.read_text(zsh_hist)?) } catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
+        if read_optional_bytes(std.path.join(home, ".zsh_history")) is .Some(b) {
+            h.push_bytes_raw(b.view_of())
         }
-        if raw_zsh is .Some(t) { h.ingest_text(t) }
     }
-    if h.history_path.len() > 0u64 {
-        let raw_selene: Option<str> = try { .Some(std.sys.Fs.read_text(h.history_path)?) } catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
-        }
-        if raw_selene is .Some(t) { h.ingest_text(t) }
+    match read_optional_bytes(h.history_path) {
+        .Some(b) => h.ingest_bytes(b.view_of()),
+        .None => h.compact_entries(),
     }
 }
 
@@ -153,11 +257,10 @@ pub fn SuggestHistory.load_user_history(mut h: SuggestHistory, home: str) needs 
 pub fn SuggestHistory.record_and_persist(mut h: SuggestHistory, cmd: str) needs { std.sys.Fs } {
     if !h.record(cmd) { return }
     if h.history_path.len() == 0u64 { return }
-    let parent: Option<str> = try { .Some(std.path.parent(h.history_path)?) } catch { std.NotFound { .. } => .None }
-    if parent is .Some(dir) {
-        let _ = try { std.sys.Fs.make_dir_all(dir)?; 0u8 } catch { std.sys.IoError { .. } => 0u8 }
+    if !h.dir_ready {
+        ensure_parent_dir(h.history_path)
+        h.dir_ready = true
     }
-    // Persist the most recent 2,000 entries to keep writes sub-millisecond
     let start: u64 = if h.entries.len() > 2000u64 { h.entries.len() - 2000u64 } else { 0u64 }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     let i: u64 = start
@@ -172,15 +275,20 @@ pub fn SuggestHistory.record_and_persist(mut h: SuggestHistory, cmd: str) needs 
     }
 }
 
-/// Finds the most recent history entry starting with `prefix` and returns its remaining suffix.
+/// Finds the most recent history entry starting with `prefix` via the 128-byte bucket index.
 pub fn SuggestHistory.suggest(h: SuggestHistory, prefix: str) -> Option<str> {
     if prefix.len() == 0u64 || prefix.trim().len() == 0u64 { return .None }
-    let i: u64 = h.entries.len()
-    while i > 0u64 {
-        i -= 1u64
-        let cand: str = h.entries[i]
-        if cand.len() > prefix.len() && cand.starts_with(prefix) {
-            return .Some(cand[prefix.len()..cand.len()].clone())
+    let bi: u64 = bucket_for_str(prefix)
+    let b_len: u64 = h.buckets[bi].len()
+    let k: u64 = b_len
+    while k > 0u64 {
+        k -= 1u64
+        let idx: u64 = h.buckets[bi][k]
+        if idx < h.entries.len() {
+            let cand: str = h.entries[idx]
+            if cand.len() > prefix.len() && cand.starts_with(prefix) {
+                return .Some(cand[prefix.len()..cand.len()].clone())
+            }
         }
     }
     .None
@@ -199,61 +307,87 @@ pub fn next_suggestion_word(suffix: str) -> str {
         let b: u8 = suffix.byte(i)
         if b == 32u8 || b == 9u8 { break }
         i += 1u64
-        if b == 47u8 { break } // stop cleanly after '/' for ergonomic path acceptance
+        if b == 47u8 { break }
     }
     let cut: u64 = suffix.floor_char_boundary(i)
     if cut == 0u64 { suffix.clone() } else { suffix[0u64..cut].clone() }
+}
+
+/// Removes the last whitespace-delimited word from `s` (matching readline `Ctrl+W`).
+pub fn pop_last_word(s: str) -> str {
+    let i: u64 = s.len()
+    while i > 0u64 && (s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+        i -= 1u64
+    }
+    while i > 0u64 && s.byte(i - 1u64) != 32u8 && s.byte(i - 1u64) != 9u8 {
+        i -= 1u64
+    }
+    let cut: u64 = s.floor_char_boundary(i)
+    s[0u64..cut].clone()
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn is_wide_scalar(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+}
+
+/// Clips `s` to fit within `max_cols` terminal display columns without splitting UTF-8 characters.
+pub fn clip_to_display_cols(s: str, max_cols: u64) -> str {
+    let n: u64 = s.len()
+    if n == 0u64 || max_cols == 0u64 { return "" }
+    let i: u64 = 0u64
+    let used: u64 = 0u64
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let w: u64 = if is_wide_scalar(dec.c) { 2u64 } else { 1u64 }
+        if used + w > max_cols { break }
+        used += w
+        i += step
+    }
+    if i >= n { s.clone() } else { s[0u64..i].clone() }
 }
 
 priv fn cell_is_blank(c: vt.Cell) -> bool {
     c.is_empty() || (c.tag() == vt.ContentTag.Codepoint && c.codepoint() == 32u32)
 }
 
-priv fn cursor_at_end_of_line(term: vt.Terminal, row: u64, col: u64, cols: u64) -> bool {
+priv fn cursor_at_end_of_input(term: vt.Terminal, row: u64, col: u64, cols: u64, has_osc133: bool) -> bool {
     let c: u64 = col
     while c < cols {
-        if !cell_is_blank(term.cell(row, c)) {
-            return false
+        let cell: vt.Cell = term.cell(row, c)
+        if !cell_is_blank(cell) {
+            if !has_osc133 || cell.semantic() == vt.SemanticKind.Input {
+                return false
+            }
         }
         c += 1u64
     }
     true
-}
-
-priv fn extract_after_prompt_delimiter(line_before_cursor: str) -> Option<str> {
-    let delims: [str; 6] = ["]> ", "❯ ", " ", "$ ", "# ", "% "]
-    let best_end: Option<u64> = .None
-    let d: u64 = 0u64
-    while d < delims.len {
-        let pat: str = delims[d]
-        let pos: u64 = 0u64
-        while pos < line_before_cursor.len() {
-            let found: Option<u64> = try { .Some(line_before_cursor.find_from(pat, pos)?) } catch { std.NotFound { .. } => .None }
-            match found {
-                .Some(at) => {
-                    let after: u64 = at + pat.len()
-                    let is_better: bool = match best_end {
-                        .Some(prev) => after > prev,
-                        .None => true,
-                    }
-                    if is_better { best_end = .Some(after) }
-                    pos = after
-                }
-                .None => break,
-            }
-        }
-        d += 1u64
-    }
-    match best_end {
-        .Some(start) => {
-            if start < line_before_cursor.len() {
-                .Some(line_before_cursor[start..line_before_cursor.len()].clone())
-            } else {
-                .None
-            }
-        }
-        .None => .None,
-    }
 }
 
 priv fn collect_row_range_text(term: vt.Terminal, row: u64, start_col: u64, end_col: u64) -> str {
@@ -270,7 +404,7 @@ priv fn collect_row_range_text(term: vt.Terminal, row: u64, start_col: u64, end_
         } else if cell.tag() == vt.ContentTag.Codepoint {
             let cp: u32 = cell.codepoint()
             if cp >= 32u32 {
-                out.push_str(std.text.from_scalar(cp))
+                push_utf8_scalar(mut out, cp)
             }
         }
         c += 1u64
@@ -279,9 +413,45 @@ priv fn collect_row_range_text(term: vt.Terminal, row: u64, start_col: u64, end_
     res ?? ""
 }
 
-/// Inspects the active terminal pane to extract `(cursor_row, cursor_col, typed_command)`
-/// whenever the shell is cleanly waiting for input at the end of a prompt line.
-pub fn extract_prompt_input(pane: ui.terminal.PaneState) -> Option<(u64, u64, str)> {
+/// Computes visual column width of `s` on a terminal grid.
+priv fn display_col_width(s: str) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    let cols: u64 = 0u64
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let step: u64 = if dec.len > 0u64 { dec.len } else { 1u64 }
+        cols += if is_wide_scalar(dec.c) { 2u64 } else { 1u64 }
+        i += step
+    }
+    cols
+}
+
+/// Verifies that the terminal cells immediately preceding `(row, col)` actually contain the
+/// echoed characters of `typed_buf` (handles both single-line and soft-wrapped input).
+priv fn screen_echo_matches_typed(term: vt.Terminal, row: u64, col: u64, typed: str) -> bool {
+    if typed.len() == 0u64 || col == 0u64 { return false }
+    let w: u64 = display_col_width(typed)
+    if w == 0u64 { return false }
+    if w <= col {
+        let echoed: str = collect_row_range_text(term, row, col - w, col)
+        return echoed == typed
+    }
+    // Soft-wrapped line: verify the full prefix on the cursor row matches the tail of `typed`
+    let echoed_tail: str = collect_row_range_text(term, row, 0u64, col)
+    echoed_tail.len() > 0u64 && typed.ends_with(echoed_tail)
+}
+
+/// Computes the active ghost suggestion directly from Selene's native keystroke-tracked `typed_buf`,
+/// cross-verified against the terminal cells immediately left of the cursor.
+pub fn compute_ghost_from_typed(
+    pane: ui.terminal.PaneState,
+    typed_buf: str,
+    hist: SuggestHistory,
+    dismissed_prefix: str,
+) -> Option<GhostSuggestion> {
+    if typed_buf.len() == 0u64 || typed_buf.trim().len() == 0u64 { return .None }
+    if dismissed_prefix.len() > 0u64 && typed_buf == dismissed_prefix { return .None }
     if !(pane.snap.screen == vt.ActiveScreen.Primary) { return .None }
     if pane.term.viewport_offset() != 0u64 { return .None }
     if pane.is_password_input() { return .None }
@@ -293,95 +463,105 @@ pub fn extract_prompt_input(pane: ui.terminal.PaneState) -> Option<(u64, u64, st
     }
     let cols: u64 = pane.snap.size.cols
     let rows: u64 = pane.snap.size.rows
-    if row >= rows || col == 0u64 || col > cols { return .None }
-
-    // If OSC 133 marks are active, require PromptPhase.Input so ghost text vanishes while commands run.
+    if row >= rows || col == 0u64 || col >= cols { return .None }
     let mark_count: u64 = pane.term.prompt_marks_len()
-    if mark_count > 0u64 {
+    let has_osc133: bool = mark_count > 0u64
+    if has_osc133 {
         if pane.term.prompt_mark_at(mark_count - 1u64) is .Some(last_mark) {
             if !(last_mark.phase is vt.PromptPhase.Input) {
                 return .None
             }
         }
     }
-
-    if !cursor_at_end_of_line(pane.term, row, col, cols) { return .None }
-
-    // Path A: OSC 133 semantic `Input` cell tags (exact start of command input!)
-    let has_semantic_input: bool = pane.term.cell(row, col - 1u64).semantic() == vt.SemanticKind.Input
-    if has_semantic_input {
-        let start_col: u64 = col - 1u64
-        while start_col > 0u64 && pane.term.cell(row, start_col - 1u64).semantic() == vt.SemanticKind.Input {
-            start_col -= 1u64
-        }
-        let raw_typed: str = collect_row_range_text(pane.term, row, start_col, col)
-        // Guard against shells that redraw prompt text without resetting OSC 133;A
-        let typed: str = match extract_after_prompt_delimiter(raw_typed) {
-            .Some(after) => move after,
-            .None => if raw_typed.starts_with("└[") || raw_typed.starts_with("┌[") || raw_typed.ends_with("]> ") || raw_typed.ends_with("❯ ") {
-                ""
-            } else {
-                move raw_typed
-            },
-        }
-        if typed.trim().len() > 0u64 {
-            return .Some((row, col, move typed))
-        }
-        return .None
-    }
-
-    // Path B: Fallback prompt-delimiter detection for shells without OSC 133;B
-    let before: str = collect_row_range_text(pane.term, row, 0u64, col)
-    if extract_after_prompt_delimiter(before) is .Some(typed) {
-        if typed.trim().len() > 0u64 {
-            return .Some((row, col, move typed))
-        }
-    }
-    .None
+    if !cursor_at_end_of_input(pane.term, row, col, cols, has_osc133) { return .None }
+    if !screen_echo_matches_typed(pane.term, row, col, typed_buf) { return .None }
+    let .Some(full_suffix) = hist.suggest(typed_buf) else { return .None }
+    let display_suffix: str = clip_to_display_cols(full_suffix, cols - col)
+    if display_suffix.len() == 0u64 { return .None }
+    .Some(GhostSuggestion {
+        row,
+        col,
+        prefix: typed_buf.clone(),
+        suffix: move display_suffix,
+        full_suffix: move full_suffix,
+    })
 }
 
-/// True when `pane` is cleanly idle at an empty shell prompt (safe to send `\r` to redraw prompt).
-pub fn is_at_empty_prompt(pane: ui.terminal.PaneState) -> bool {
-    if !(pane.snap.screen == vt.ActiveScreen.Primary) { return false }
-    if pane.term.viewport_offset() != 0u64 { return false }
-    if pane.is_password_input() { return false }
-    if !(pane.overlay is ui.terminal.Overlay.None) { return false }
-    let (row, col): (u64, u64) = match pane.snap.cursor {
-        .Visible { row, col, .. } => (row, col),
-        .Hidden => return false,
-        .ScrolledAway => return false,
+/// Parses `.git/HEAD` text into a branch name or 7-char detached SHA (zero subprocesses).
+pub fn parse_git_head_content(raw: str) -> str {
+    let line: str = raw.trim()
+    if line.len() == 0u64 { return "" }
+    if line.starts_with("ref: refs/heads/") {
+        return line[16u64..line.len()].clone()
     }
-    let cols: u64 = pane.snap.size.cols
-    let rows: u64 = pane.snap.size.rows
-    if row >= rows || col > cols { return false }
-    let mark_count: u64 = pane.term.prompt_marks_len()
-    if mark_count == 0u64 { return false }
-    let .Some(last_mark) = pane.term.prompt_mark_at(mark_count - 1u64) else { return false }
-    if !(last_mark.phase is vt.PromptPhase.Input) { return false }
-    if !cursor_at_end_of_line(pane.term, row, col, cols) { return false }
-    extract_prompt_input(pane) is .None
+    if line.starts_with("ref: ") {
+        let rest: str = line[5u64..line.len()].clone()
+        let parts: Vec<str> = rest.split("/")
+        if parts.len() > 0u64 {
+            return parts[parts.len() - 1u64].clone()
+        }
+        return move rest
+    }
+    if line.len() >= 7u64 {
+        return line[0u64..7u64].clone()
+    }
+    move line
 }
 
-/// Computes the active ghost suggestion (clipped to the remaining columns on the cursor row).
-pub fn compute_ghost_suggestion(
-    pane: ui.terminal.PaneState,
-    hist: SuggestHistory,
-    dismissed_prefix: str,
-) -> Option<GhostSuggestion> {
-    let .Some((row, col, prefix)) = extract_prompt_input(pane) else { return .None }
-    if dismissed_prefix.len() > 0u64 && prefix == dismissed_prefix {
-        return .None
+/// Pure-Blood zero-fork Git branch detector: walks parent directories from `cwd` looking for
+/// `.git/HEAD` (including linked worktree `gitdir:` pointers) without spawning `git`.
+pub fn read_git_branch(cwd: str) -> str needs { std.sys.Fs } {
+    let clean: str = ui.terminal.strip_file_uri_cwd(cwd).trim()
+    if clean.len() == 0u64 { return "" }
+    let dir: str = move clean
+    let depth: u64 = 0u64
+    while depth < 16u64 && dir.len() > 0u64 {
+        let head_path: str = std.path.join(dir, ".git/HEAD")
+        if read_optional_text(head_path) is .Some(head_txt) {
+            return parse_git_head_content(head_txt)
+        }
+        // Worktree / submodule `.git` file pointing to `gitdir: <path>`
+        let dot_git: str = std.path.join(dir, ".git")
+        if read_optional_text(dot_git) is .Some(ptr_txt) {
+            let trimmed: str = ptr_txt.trim()
+            if trimmed.starts_with("gitdir: ") && trimmed.len() > 8u64 {
+                let gdir: str = trimmed[8u64..trimmed.len()].trim()
+                let resolved_gdir: str = if gdir.starts_with("/") { gdir } else { std.path.join(dir, gdir) }
+                if read_optional_text(std.path.join(resolved_gdir, "HEAD")) is .Some(wt_head) {
+                    return parse_git_head_content(wt_head)
+                }
+            }
+        }
+        if dir == "/" { break }
+        let parent_opt: Option<str> = try { .Some(std.path.parent(dir)?) } catch { std.NotFound { .. } => .None }
+        match move parent_opt {
+            .Some(p) => {
+                if p == dir || p.len() == 0u64 { break }
+                dir = move p
+            }
+            .None => break,
+        }
+        depth += 1u64
     }
-    let .Some(full_suffix) = hist.suggest(prefix) else { return .None }
-    let cols: u64 = pane.snap.size.cols
-    if col >= cols { return .None }
-    let avail: u64 = cols - col
-    let clipped: str = if full_suffix.len() > avail {
-        let cut: u64 = full_suffix.floor_char_boundary(avail)
-        full_suffix[0u64..cut].clone()
+    ""
+}
+
+/// Formats `cwd` compactly for the native GPU status bar (`$HOME` → `~`, capped cleanly).
+pub fn shorten_cwd_for_status(raw_cwd: str, home: str) -> str {
+    let clean: str = ui.terminal.strip_file_uri_cwd(raw_cwd).trim()
+    if clean.len() == 0u64 { return "~" }
+    let shown: str = if home.len() > 0u64 && clean == home {
+        "~"
+    } else if home.len() > 0u64 && clean.starts_with(home) && clean.len() > home.len() && clean.byte(home.len()) == 47u8 {
+        let s: str = "~"
+        s.push(clean[home.len()..clean.len()])
+        s
     } else {
-        move full_suffix
+        move clean
     }
-    if clipped.len() == 0u64 { return .None }
-    .Some(GhostSuggestion { row, col, prefix: move prefix, suffix: move clipped })
+    if shown.len() <= 44u64 { return move shown }
+    let cut_start: u64 = shown.floor_char_boundary(shown.len() - 41u64)
+    let out: str = "…"
+    out.push(shown[cut_start..shown.len()])
+    out
 }

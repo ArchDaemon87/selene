@@ -1,5 +1,5 @@
-/// Omarchy `colors.toml` parser, fallback palette, WCAG-contrasted chrome colors, and
-/// `ui.terminal.Theme` builder (`namespace selene`).
+/// Omarchy `colors.toml` parser, dark & light fallback palettes, WCAG-contrasted chrome colors,
+/// and `ui.terminal.Theme` builder (`namespace selene`).
 namespace selene
 
 /// UI chrome colors derived from Omarchy's `colors.toml` alongside the 16-color ANSI palette.
@@ -16,7 +16,6 @@ pub struct SeleneTheme {
     tab_muted_fg: vt.Rgb,
     accent_fg: vt.Rgb,
     warning: vt.Rgb,
-    danger: vt.Rgb,
 }
 
 priv fn hex_nibble(b: u8) -> Option<u8> {
@@ -37,7 +36,7 @@ priv fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     .Some(h * 16u8 + l)
 }
 
-/// Parses `#RRGGBB`, `#RGB`, `#RRGGBBAA`, `0xRRGGBB`, or `rgba(RRGGBBAA)` into an `Srgb`.
+/// Parses `#RRGGBB`, `#RGB`, `#RRGGBBAA`, `0xRRGGBB`, `rgb(...)`, or `rgba(...)` into `vt.Rgb`.
 pub fn parse_hex_color(raw: str) -> Option<vt.Rgb> {
     let s: str = raw.trim()
     if s.len() == 0u64 { return .None }
@@ -47,7 +46,7 @@ pub fn parse_hex_color(raw: str) -> Option<vt.Rgb> {
         s[2u64..s.len()]
     } else if s.starts_with("rgba(") && s.ends_with(")") && s.len() >= 12u64 {
         s[5u64..s.len() - 1u64]
-    } else if s.starts_with("rgb(") && s.ends_with(")") && s.len() >= 10u64 {
+    } else if s.starts_with("rgb(") && s.ends_with(")") && s.len() >= 8u64 {
         s[4u64..s.len() - 1u64]
     } else {
         s
@@ -92,15 +91,26 @@ priv fn best_contrast_ink(bg: vt.Rgb, dark_ink: vt.Rgb, light_ink: vt.Rgb) -> vt
 priv fn strip_toml_comment(line: str) -> str {
     let in_double: bool = false
     let in_single: bool = false
+    let escaped: bool = false
     let i: u64 = 0u64
     let n: u64 = line.len()
     while i < n {
         let b: u8 = line.byte(i)
-        if b == 34u8 && !in_single {
-            in_double = !in_double
-        } else if b == 39u8 && !in_double {
-            in_single = !in_single
-        } else if b == 35u8 && !in_double && !in_single {
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 { in_single = false }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 {
             return line[0u64..i].clone()
         }
         i += 1u64
@@ -114,27 +124,59 @@ priv fn unquote_toml_str(raw: str) -> str {
     if n >= 2u64 {
         let first: u8 = s.byte(0u64)
         let last: u8 = s.byte(n - 1u64)
-        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+        if first == 39u8 && last == 39u8 {
             return s[1u64..n - 1u64].clone()
+        }
+        if first == 34u8 && last == 34u8 {
+            let inner: view str = s[1u64..n - 1u64]
+            let has_bs: bool = try { let _ = inner.find("\\")?; true } catch { std.NotFound { .. } => false }
+            if !has_bs { return inner.to_owned() }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len())
+            let i: u64 = 0u64
+            let in_len: u64 = inner.len()
+            while i < in_len {
+                let b: u8 = inner.byte(i)
+                if b == 92u8 && i + 1u64 < in_len {
+                    let nxt: u8 = inner.byte(i + 1u64)
+                    if nxt == 34u8 { buf.push_byte(34u8) }
+                    else if nxt == 92u8 { buf.push_byte(92u8) }
+                    else if nxt == 110u8 { buf.push_byte(10u8) }
+                    else if nxt == 116u8 { buf.push_byte(9u8) }
+                    else if nxt == 114u8 { buf.push_byte(13u8) }
+                    else { buf.push_byte(nxt) }
+                    i += 2u64
+                } else {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+            let res: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+            return res ?? inner.to_owned()
         }
     }
     s
 }
 
-/// Parses flat `key = value` pairs from a TOML document (ignoring sections and comments).
+/// Parses top-level `key = value` pairs from a TOML document (stopping before `[section]` tables
+/// so nested table keys never overwrite top-level keys).
 pub fn parse_flat_toml(src: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new<str, str>()
+    let in_section: bool = false
     let lines: Vec<str> = src.lines()
     let i: u64 = 0u64
     while i < lines.len() {
         let clean: str = strip_toml_comment(lines[i]).trim()
-        if clean.len() > 0u64 && !clean.starts_with("[") {
-            let eq: Option<u64> = try { .Some(clean.find("=")?) } catch { std.NotFound { .. } => .None }
-            if eq is .Some(pos) {
-                let key: str = clean[0u64..pos].trim()
-                let val: str = unquote_toml_str(clean[pos + 1u64..clean.len()])
-                if key.len() > 0u64 && val.len() > 0u64 {
-                    out.insert(move key, move val)
+        if clean.len() > 0u64 {
+            if clean.starts_with("[") {
+                in_section = true
+            } else if !in_section {
+                let eq: Option<u64> = try { .Some(clean.find("=")?) } catch { std.NotFound { .. } => .None }
+                if eq is .Some(pos) {
+                    let key: str = clean[0u64..pos].trim()
+                    let val: str = unquote_toml_str(clean[pos + 1u64..clean.len()])
+                    if key.len() > 0u64 && val.len() > 0u64 {
+                        out.insert(move key, move val)
+                    }
                 }
             }
         }
@@ -156,63 +198,119 @@ priv fn pick_color(kv: Map<str, str>, keys: [str], fallback: vt.Rgb) -> vt.Rgb {
     fallback
 }
 
-/// Default Selene dark palette (Omarchy fallback colors) when no Omarchy theme is found.
-pub fn SeleneTheme.fallback_dark() -> SeleneTheme {
-    let bg: vt.Rgb = vt.Rgb { r: 14u8, g: 14u8, b: 16u8 }
-    let fg: vt.Rgb = vt.Rgb { r: 230u8, g: 230u8, b: 233u8 }
-    let accent: vt.Rgb = vt.Rgb { r: 101u8, g: 245u8, b: 212u8 }
-    let selection: vt.Rgb = vt.Rgb { r: 58u8, g: 58u8, b: 64u8 }
-    let muted: vt.Rgb = vt.Rgb { r: 138u8, g: 140u8, b: 158u8 }
-    let red: vt.Rgb = vt.Rgb { r: 247u8, g: 118u8, b: 142u8 }
-    let green: vt.Rgb = vt.Rgb { r: 158u8, g: 206u8, b: 106u8 }
-    let yellow: vt.Rgb = vt.Rgb { r: 224u8, g: 175u8, b: 104u8 }
-    let blue: vt.Rgb = vt.Rgb { r: 122u8, g: 162u8, b: 247u8 }
-    let magenta: vt.Rgb = vt.Rgb { r: 187u8, g: 154u8, b: 247u8 }
-    let cyan: vt.Rgb = vt.Rgb { r: 125u8, g: 207u8, b: 255u8 }
-    let white: vt.Rgb = vt.Rgb { r: 248u8, g: 248u8, b: 252u8 }
-    let black: vt.Rgb = vt.Rgb { r: 8u8, g: 9u8, b: 12u8 }
+priv fn rgb(r: u8, g: u8, b: u8) -> vt.Rgb {
+    vt.Rgb { r, g, b }
+}
+
+priv fn make_dark_preset(
+    bg: vt.Rgb,
+    fg: vt.Rgb,
+    accent: vt.Rgb,
+    selection: vt.Rgb,
+    muted: vt.Rgb,
+    tab_bar_bg: vt.Rgb,
+    tab_border: vt.Rgb,
+    ansi: [vt.Rgb; 16],
+) -> SeleneTheme {
+    let black: vt.Rgb = rgb(10u8, 10u8, 14u8)
+    let white: vt.Rgb = rgb(250u8, 250u8, 252u8)
+    let tab_inactive_bg: vt.Rgb = srgb_mix(bg, tab_bar_bg, 50u32)
     let term: ui.terminal.Theme = ui.terminal.Theme {
         fg,
         bg,
         cursor: accent,
         cursor_text: best_contrast_ink(accent, black, white),
         selection_bg: selection,
-        selection_alpha: 0.48,
-        match_bg: srgb_mix(bg, yellow, 35u32),
-        active_match_bg: srgb_mix(bg, accent, 55u32),
-        link_color: accent,
-        ansi: [
-            vt.Rgb { r: 22u8, g: 23u8, b: 28u8 },
-            red,
-            green,
-            yellow,
-            blue,
-            magenta,
-            cyan,
-            fg,
-            muted,
-            srgb_mix(red, white, 22u32),
-            srgb_mix(green, white, 22u32),
-            srgb_mix(yellow, white, 22u32),
-            srgb_mix(blue, white, 22u32),
-            srgb_mix(magenta, white, 22u32),
-            srgb_mix(cyan, white, 22u32),
-            white,
-        ],
+        selection_alpha: 0.50,
+        match_bg: srgb_mix(bg, ansi[3u64], 34u32),
+        active_match_bg: srgb_mix(bg, accent, 52u32),
+        link_color: ui.terminal.ensure_min_contrast(accent, bg, 3.2),
+        ansi,
     }
     SeleneTheme {
         term: move term,
         kind: ui.terminal.ThemeKind.Dark,
         accent,
-        tab_bar_bg: black,
-        tab_inactive_bg: vt.Rgb { r: 18u8, g: 19u8, b: 24u8 },
+        tab_bar_bg,
+        tab_inactive_bg,
         tab_active_bg: bg,
-        tab_border: vt.Rgb { r: 38u8, g: 40u8, b: 50u8 },
-        tab_fg: fg,
-        tab_muted_fg: muted,
+        tab_border,
+        tab_fg: ui.terminal.ensure_min_contrast(fg, bg, 4.5),
+        tab_muted_fg: ui.terminal.ensure_min_contrast(muted, tab_inactive_bg, 3.0),
+        accent_fg: best_contrast_ink(accent, black, white),
+        warning: ansi[3u64],
+    }
+}
+
+/// Default Selene dark palette (Omarchy fallback colors) when no Omarchy theme is found.
+pub fn SeleneTheme.fallback_dark() -> SeleneTheme {
+    let bg: vt.Rgb = rgb(14u8, 14u8, 16u8)
+    let fg: vt.Rgb = rgb(230u8, 230u8, 233u8)
+    let accent: vt.Rgb = rgb(101u8, 245u8, 212u8)
+    let muted: vt.Rgb = rgb(138u8, 140u8, 158u8)
+    let red: vt.Rgb = rgb(247u8, 118u8, 142u8)
+    let green: vt.Rgb = rgb(158u8, 206u8, 106u8)
+    let yellow: vt.Rgb = rgb(224u8, 175u8, 104u8)
+    let blue: vt.Rgb = rgb(122u8, 162u8, 247u8)
+    let magenta: vt.Rgb = rgb(187u8, 154u8, 247u8)
+    let cyan: vt.Rgb = rgb(125u8, 207u8, 255u8)
+    let white: vt.Rgb = rgb(248u8, 248u8, 252u8)
+    make_dark_preset(
+        bg, fg, accent, rgb(58u8, 58u8, 64u8), muted,
+        rgb(8u8, 9u8, 12u8), rgb(38u8, 40u8, 50u8),
+        [
+            rgb(22u8, 23u8, 28u8), red, green, yellow, blue, magenta, cyan, fg,
+            muted, srgb_mix(red, white, 22u32), srgb_mix(green, white, 22u32), srgb_mix(yellow, white, 22u32),
+            srgb_mix(blue, white, 22u32), srgb_mix(magenta, white, 22u32), srgb_mix(cyan, white, 22u32), white,
+        ],
+    )
+}
+
+/// Accessible light-mode fallback palette used when Omarchy `colors.toml` declares `mode = "light"`
+/// with omitted keys.
+pub fn SeleneTheme.fallback_light() -> SeleneTheme {
+    let bg: vt.Rgb = rgb(246u8, 247u8, 251u8)
+    let fg: vt.Rgb = rgb(29u8, 32u8, 38u8)
+    let accent: vt.Rgb = rgb(9u8, 105u8, 218u8)
+    let muted: vt.Rgb = rgb(92u8, 98u8, 114u8)
+    let red: vt.Rgb = rgb(204u8, 36u8, 29u8)
+    let green: vt.Rgb = rgb(44u8, 134u8, 54u8)
+    let yellow: vt.Rgb = rgb(168u8, 108u8, 12u8)
+    let blue: vt.Rgb = rgb(26u8, 95u8, 180u8)
+    let magenta: vt.Rgb = rgb(136u8, 57u8, 178u8)
+    let cyan: vt.Rgb = rgb(14u8, 116u8, 144u8)
+    let black: vt.Rgb = rgb(12u8, 12u8, 16u8)
+    let white: vt.Rgb = rgb(252u8, 252u8, 254u8)
+    let tab_bar_bg: vt.Rgb = rgb(232u8, 235u8, 242u8)
+    let tab_inactive_bg: vt.Rgb = srgb_mix(bg, tab_bar_bg, 55u32)
+    let term: ui.terminal.Theme = ui.terminal.Theme {
+        fg,
+        bg,
+        cursor: accent,
+        cursor_text: best_contrast_ink(accent, black, white),
+        selection_bg: rgb(198u8, 218u8, 246u8),
+        selection_alpha: 0.42,
+        match_bg: srgb_mix(bg, yellow, 42u32),
+        active_match_bg: srgb_mix(bg, accent, 55u32),
+        link_color: ui.terminal.ensure_min_contrast(accent, bg, 3.2),
+        ansi: [
+            rgb(36u8, 41u8, 47u8), red, green, yellow, blue, magenta, cyan, rgb(104u8, 112u8, 128u8),
+            muted, srgb_mix(red, black, 18u32), srgb_mix(green, black, 18u32), srgb_mix(yellow, black, 18u32),
+            srgb_mix(blue, black, 18u32), srgb_mix(magenta, black, 18u32), srgb_mix(cyan, black, 18u32), fg,
+        ],
+    }
+    SeleneTheme {
+        term: move term,
+        kind: ui.terminal.ThemeKind.Light,
+        accent,
+        tab_bar_bg,
+        tab_inactive_bg,
+        tab_active_bg: bg,
+        tab_border: rgb(206u8, 212u8, 224u8),
+        tab_fg: ui.terminal.ensure_min_contrast(fg, bg, 4.5),
+        tab_muted_fg: ui.terminal.ensure_min_contrast(muted, tab_inactive_bg, 3.0),
         accent_fg: best_contrast_ink(accent, black, white),
         warning: yellow,
-        danger: red,
     }
 }
 
@@ -224,24 +322,42 @@ pub fn parse_omarchy_colors(toml_text: str) -> SeleneTheme {
     if kv.len() == 0u64 {
         return SeleneTheme.fallback_dark()
     }
-    let fb: SeleneTheme = SeleneTheme.fallback_dark()
+    let mode_light: Option<bool> = match kv.get_view("mode") {
+        .Some(m) => if m == "light" || m == "Light" { .Some(true) }
+                    else if m == "dark" || m == "Dark" { .Some(false) }
+                    else { .None },
+        .None => .None,
+    }
+    let probe_bg: Option<vt.Rgb> = match kv.get_view("background") {
+        .Some(r) => parse_hex_color(r),
+        .None => match kv.get_view("bg") {
+            .Some(r) => parse_hex_color(r),
+            .None => match kv.get_view("color0") {
+                .Some(r) => parse_hex_color(r),
+                .None => .None,
+            },
+        },
+    }
+    let is_light: bool = match mode_light {
+        .Some(b) => b,
+        .None => match probe_bg {
+            .Some(b) => srgb_luminance(b) > 0.35,
+            .None => false,
+        },
+    }
+    let fb: SeleneTheme = if is_light { SeleneTheme.fallback_light() } else { SeleneTheme.fallback_dark() }
     let bg: vt.Rgb = pick_color(kv, ["background", "bg", "color0"], fb.term.bg)
     let fg: vt.Rgb = pick_color(kv, ["foreground", "fg", "color7"], fb.term.fg)
-    let is_light: bool = if kv.get_view("mode") is .Some(m) {
-        m == "light" || m == "Light"
-    } else {
-        srgb_luminance(bg) > 0.35
-    }
     let kind: ui.terminal.ThemeKind = if is_light {
         ui.terminal.ThemeKind.Light
     } else {
         ui.terminal.ThemeKind.Dark
     }
-    let white: vt.Rgb = vt.Rgb { r: 250u8, g: 250u8, b: 252u8 }
-    let black: vt.Rgb = vt.Rgb { r: 12u8, g: 12u8, b: 16u8 }
+    let white: vt.Rgb = rgb(250u8, 250u8, 252u8)
+    let black: vt.Rgb = rgb(12u8, 12u8, 16u8)
     let lift_target: vt.Rgb = if is_light { black } else { white }
     let accent: vt.Rgb = pick_color(kv, ["accent", "cyan", "blue", "color4"], fb.accent)
-    let muted: vt.Rgb = pick_color(kv, ["muted", "dark_foreground", "color8"], srgb_mix(fg, bg, 45u32))
+    let muted: vt.Rgb = pick_color(kv, ["muted", "dark_foreground", "color8", "bright_black"], srgb_mix(fg, bg, 45u32))
     let selection: vt.Rgb = pick_color(kv, ["selection", "selection_background", "lighter_background", "color8"], srgb_mix(bg, accent, 30u32))
 
     let red: vt.Rgb = pick_color(kv, ["red", "color1"], fb.term.ansi[1u64])
@@ -251,9 +367,10 @@ pub fn parse_omarchy_colors(toml_text: str) -> SeleneTheme {
     let magenta: vt.Rgb = pick_color(kv, ["magenta", "purple", "color5"], fb.term.ansi[5u64])
     let cyan: vt.Rgb = pick_color(kv, ["cyan", "color6"], fb.term.ansi[6u64])
 
-    let c0: vt.Rgb = pick_color(kv, ["dark_background", "color0"], srgb_mix(bg, black, 25u32))
+    let c0_fb: vt.Rgb = if is_light { fb.term.ansi[0u64] } else { srgb_mix(bg, black, 25u32) }
+    let c0: vt.Rgb = pick_color(kv, ["dark_background", "color0"], c0_fb)
     let c7: vt.Rgb = pick_color(kv, ["dark_foreground", "foreground", "color7"], fg)
-    let c8: vt.Rgb = pick_color(kv, ["color8", "muted"], muted)
+    let c8: vt.Rgb = pick_color(kv, ["bright_black", "color8", "muted"], muted)
     let c9: vt.Rgb = pick_color(kv, ["bright_red", "color9"], srgb_mix(red, lift_target, 24u32))
     let c10: vt.Rgb = pick_color(kv, ["bright_green", "color10"], srgb_mix(green, lift_target, 24u32))
     let c11: vt.Rgb = pick_color(kv, ["bright_yellow", "color11"], srgb_mix(yellow, lift_target, 24u32))
@@ -268,7 +385,7 @@ pub fn parse_omarchy_colors(toml_text: str) -> SeleneTheme {
     let tab_inactive_bg: vt.Rgb = pick_color(kv, ["dark_background"], srgb_mix(bg, tab_bar_bg, 50u32))
     let tab_border: vt.Rgb = pick_color(kv, ["lighter_background"], srgb_mix(bg, fg, 14u32))
     let tab_fg: vt.Rgb = ui.terminal.ensure_min_contrast(fg, bg, 4.5)
-    let tab_muted_fg: vt.Rgb = ui.terminal.ensure_min_contrast(muted, tab_bar_bg, 3.0)
+    let tab_muted_fg: vt.Rgb = ui.terminal.ensure_min_contrast(muted, tab_inactive_bg, 3.0)
     let link_color: vt.Rgb = ui.terminal.ensure_min_contrast(accent, bg, 3.2)
     let match_bg: vt.Rgb = srgb_mix(bg, yellow, if is_light { 42u32 } else { 32u32 })
     let active_match_bg: vt.Rgb = srgb_mix(bg, accent, if is_light { 55u32 } else { 48u32 })
@@ -297,53 +414,8 @@ pub fn parse_omarchy_colors(toml_text: str) -> SeleneTheme {
         tab_fg,
         tab_muted_fg,
         accent_fg: best_contrast_ink(accent, black, white),
-        warning: yellow,
-        danger: red,
+        warning: ui.terminal.ensure_min_contrast(yellow, tab_bar_bg, 3.0),
     }
-}
-
-priv fn make_dark_preset(
-    bg: vt.Rgb,
-    fg: vt.Rgb,
-    accent: vt.Rgb,
-    selection: vt.Rgb,
-    muted: vt.Rgb,
-    tab_bar_bg: vt.Rgb,
-    tab_border: vt.Rgb,
-    ansi: [vt.Rgb; 16],
-) -> SeleneTheme {
-    let black: vt.Rgb = vt.Rgb { r: 10u8, g: 10u8, b: 14u8 }
-    let white: vt.Rgb = vt.Rgb { r: 250u8, g: 250u8, b: 252u8 }
-    let term: ui.terminal.Theme = ui.terminal.Theme {
-        fg,
-        bg,
-        cursor: accent,
-        cursor_text: best_contrast_ink(accent, black, white),
-        selection_bg: selection,
-        selection_alpha: 0.50,
-        match_bg: srgb_mix(bg, ansi[3u64], 34u32),
-        active_match_bg: srgb_mix(bg, accent, 52u32),
-        link_color: ui.terminal.ensure_min_contrast(accent, bg, 3.2),
-        ansi,
-    }
-    SeleneTheme {
-        term: move term,
-        kind: ui.terminal.ThemeKind.Dark,
-        accent,
-        tab_bar_bg,
-        tab_inactive_bg: srgb_mix(bg, tab_bar_bg, 50u32),
-        tab_active_bg: bg,
-        tab_border,
-        tab_fg: ui.terminal.ensure_min_contrast(fg, bg, 4.5),
-        tab_muted_fg: ui.terminal.ensure_min_contrast(muted, tab_bar_bg, 3.0),
-        accent_fg: best_contrast_ink(accent, black, white),
-        warning: ansi[3u64],
-        danger: ansi[1u64],
-    }
-}
-
-priv fn rgb(r: u8, g: u8, b: u8) -> vt.Rgb {
-    vt.Rgb { r, g, b }
 }
 
 /// Returns one of Selene's built-in color palettes by slug:
@@ -477,8 +549,8 @@ pub fn theme_kind_to_ui(kind: ui.terminal.ThemeKind) -> ui.tokens.Theme {
     }
 }
 
-/// Parses `[font] base-size = N` from Omarchy's `~/.config/omarchy/shell.toml`.
-/// Returns `.None` if absent or malformed; clamps valid values to `9..=24` pt.
+/// Parses `[font] base-size = N` (integer or fractional pt) from Omarchy's `~/.config/omarchy/shell.toml`.
+/// Returns `.None` if absent or malformed; clamps valid values to `9.0..=24.0` pt.
 pub fn parse_shell_toml_font_size(toml_text: str) -> Option<f32> {
     let in_font: bool = false
     let lines: Vec<str> = toml_text.lines()
@@ -494,13 +566,14 @@ pub fn parse_shell_toml_font_size(toml_text: str) -> Option<f32> {
                 let key: str = clean[0u64..pos].trim()
                 if key == "base-size" || key == "base_size" {
                     let raw: str = unquote_toml_str(clean[pos + 1u64..clean.len()])
-                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch {
+                    let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch {
                         std.Malformed { .. } => .None,
-                        std.Overflow { .. } => .None,
                     }
-                    if parsed is .Some(sz) {
-                        let clamped: u64 = std.num.clamp(sz, 9u64, 24u64)
-                        return .Some(clamped.to_f32())
+                    if parsed is .Some(v) {
+                        let f: f32 = v.to_f32()
+                        if std.f32.is_finite(f) {
+                            return .Some(clamp_f32(f, 9.0, 24.0))
+                        }
                     }
                 }
             }

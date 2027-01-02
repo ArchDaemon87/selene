@@ -15,28 +15,41 @@
   <img src="https://img.shields.io/badge/license-MIT-4ade80?style=flat-square" alt="MIT License" />
 </p>
 
-> **Beta (`v0.1.1-beta`):** Selene is an early beta built on the experimental Blood `0.0.30` toolchain and `wgpu-native` v29. Expect rough edges and breaking changes as both Selene and Blood evolve.
+> **Beta (`v0.1.2-beta`):** Selene is an early beta built on the experimental Blood `0.0.30` toolchain and `wgpu-native` v29. Expect rough edges and breaking changes as both Selene and Blood evolve.
 
-Every theme, font choice, prompt style, and productivity feature is built directly into Selene in pure Blood (zero shell plugins or external tools required) and can be toggled live via the **Command Palette (`Ctrl+Shift+P`)** — including a one-click **Vanilla Mode** and **Save Current Settings as Default**.
+Every feature — native prompt styles (`selene prompt`), keystroke-tracked autosuggestions, GPU status bar, fuzzy history picker, split panes, and live Hyprland transparency — is built natively in pure Blood. Everything can be toggled live in-place via the **Command Palette (`Ctrl+Shift+P`, `Space` toggles settings)**, including one-click **Vanilla Mode** and **Save Current Settings as Default**.
+
+Selene ships in **two tailored editions** from the same Blood codebase:
+- **Omarchy Edition (`selene` / `build/selene`):** Automatically tracks Omarchy's live theme (`colors.toml`) and system font (`omarchy-font-current` + `shell.toml`), omitting redundant theme & font pickers from settings.
+- **Vanilla Arch Edition (`selene-arch` / `build/selene-arch`):** Standalone Arch Linux build with **8 built-in color palettes** and **6 Nerd Font choices** right inside the Command Palette.
 
 ## Highlights
 
-- **Tabbed Command Palette (`Ctrl+Shift+P`, `Tab` switches tabs):** Split cleanly into **Customization** (themes, fonts, prompt styles, cursor, opacity, autosuggestions, Vanilla Mode, Save as Default) and **Actions** (splits, zoom, tabs, search, history, Omarchy reload) with fuzzy search.
-- **One-Click Vanilla Mode (`--vanilla` or `Ctrl+Shift+P` → `Toggle Vanilla Mode`):** Instantly strips custom palettes, prompt wrappers, autosuggestions, and unfocused dimming for a completely raw terminal.
-- **Built-in Color Palettes:** `omarchy` *(default, live hot-reload from `~/.local/state/omarchy/current/theme/colors.toml`)*, `selene-nocturne`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `gruvbox-dark`, `nord`, `rose-pine`, and `vanilla`.
-- **5 Built-in Prompt Styles (Bash & Zsh, zero plugins required):** `darkblood` *(default)*, `minimal` *(with slow-command timer)*, `powerline`, `robbyrussell`, and `vanilla` — all rendered strictly via ANSI 16-color codes so they adapt live to Omarchy dark & light themes.
-- **Native Inline Autosuggestions:** Fish/`zsh-autosuggestions`-style ghost text built directly into Selene in pure Blood; works in Bash, Zsh, or any shell, seeds from `~/.bash_history`, `~/.zsh_history`, and `~/.local/share/selene/history`, and auto-suppresses in `nvim`/`btop`, password prompts, and while commands run.
+- **Tabbed Command Palette (`Ctrl+Shift+P`, `Tab` switches tabs):** Split cleanly into **Customization** (`Space` toggles settings in-place with live badge updates) and **Actions** (`Enter` runs splits, zoom, tabs, history, Omarchy reload) with fuzzy search.
+- **Native Blood Prompt Engine (`selene prompt`):** Built-in compiled Blood renderer for `darkblood`, `minimal`, `powerline`, `robbyrussell`, and `vanilla` (leaving Starship / your native shell prompt 100% untouched) with pure-Blood zero-fork `.git/HEAD` branch detection, ANSI 16-color palette syncing, and OSC 7 / OSC 133 semantic marks.
+- **Live Window Transparency & Blur Toggle (`100% / 92% / 85% / 75%`, `BLUR` / `CLEAR`):** Applies real-time Hyprland compositor opacity and lets you switch live between frosted blurred glass and clear sharp transparency (supporting both Hyprland 0.57+ Lua and classic Arch Hyprland).
+- **One-Click Vanilla Mode (`--vanilla` or `Ctrl+Shift+P` → `Toggle Vanilla Mode`):** Instantly strips prompt overrides, custom palettes, native status bar, autosuggestions, opacity, and unfocused dimming for a completely raw terminal.
+- **Optional Native GPU Status Bar (`status-bar = true`):** Rendered directly in Vulkan at the bottom of the window showing CWD, pure-Blood zero-fork `.git/HEAD` branch detection, split count, and active mode.
+- **Native Keystroke-Tracked Inline Autosuggestions:** Pure-Blood ghost completion integrated directly into Selene's input pipeline and verified against echoed terminal cells; works with **any prompt or shell** (Selene prompts, Starship, Bash, Zsh, Fish), seeds from `~/.bash_history`, `~/.zsh_history`, and `~/.local/share/selene/history`, and auto-suppresses in `nvim`/`btop`, password prompts, and while commands run.
+- **Native Fuzzy Scrollback Search (`Ctrl+Shift+F`, toggleable):** Pure-Blood fuzzy finder over the active pane's scrollback & screen (`Enter` jumps and highlights the line, `Tab` copies it to clipboard). Toggle it off in Customization (or `--no-fuzzy-search`) to fall back to standard exact literal Find.
 - **Fuzzy History Picker (`Ctrl+R`):** Built-in Atuin/`fzf`-style history overlay (`Enter` to run, `Tab` to insert without running).
-- **Split Panes & Auto-Hiding Tabs:** Horizontal/vertical binary splits per tab (`Ctrl+Shift+D` / `E`), `Alt+Arrows` focus navigation, `Ctrl+Shift+Z` pane zoom, subtle unfocused pane dimming, and an auto-hiding Omarchy tab bar.
-- **Live-Switchable Fonts, Color Emoji & Native Wayland Fractional Scaling:** Switch live between your **Omarchy System Font** (`omarchy`, resolved via `omarchy-font-current`) and 6 popular Nerd Fonts (`VictorMono Nerd Font`, `JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, `Hack Nerd Font`, `IosevkaTerm Nerd Font`), with native color emoji rendering (BGRA8 GPU glyph atlas), Wayland fractional scaling (`wp_fractional_scale_v1`), smooth eased mouse-wheel scrolling, and 1-to-1 scaling with Omarchy's `~/.config/omarchy/shell.toml` `[font] base-size`.
+- **Split Panes & Auto-Hiding Tabs:** Horizontal/vertical binary splits per tab (`Ctrl+Shift+D` / `E`), `Alt+Arrows` focus navigation, `Ctrl+Shift+Z` pane zoom, subtle unfocused pane dimming, and an auto-hiding tab bar.
+- **Color Emoji & Native Wayland Fractional Scaling:** Native BGRA8 color emoji rendering, `wp_fractional_scale_v1`, smooth eased mouse-wheel scrolling, and 1-to-1 scaling with Omarchy's `~/.config/omarchy/shell.toml` `[font] base-size`.
 
 ## Install on Arch Linux / Omarchy (Recommended)
 
-Pre-built Arch Linux Pacman packages (`.pkg.tar.zst`) are automatically built and tested on Arch Linux for every release on the **[GitHub Releases](https://github.com/ArchDaemon87/selene/releases)** page — no Blood compiler or manual `wgpu-native` setup required:
+Pre-built Arch Linux Pacman packages (`.pkg.tar.zst`) for **both** editions are automatically built and tested on Arch Linux for every release on the **[GitHub Releases](https://github.com/ArchDaemon87/selene/releases)** page — no Blood compiler or manual `wgpu-native` setup required:
 
+**Omarchy Edition** (tracks Omarchy's live theme & font switcher):
 ```sh
-curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.1-beta/selene-0.1.1beta-1-x86_64.pkg.tar.zst
-sudo pacman -U ./selene-0.1.1beta-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.2-beta/selene-0.1.2beta-1-x86_64.pkg.tar.zst
+sudo pacman -U ./selene-0.1.2beta-1-x86_64.pkg.tar.zst
+```
+
+**Vanilla Arch Edition** (includes 8 built-in color themes & 6 Nerd Fonts):
+```sh
+curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.2-beta/selene-arch-0.1.2beta-1-x86_64.pkg.tar.zst
+sudo pacman -U ./selene-arch-0.1.2beta-1-x86_64.pkg.tar.zst
 ```
 
 Installing the package automatically sets up:
@@ -50,7 +63,7 @@ Installing the package automatically sets up:
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+Shift+P` | **Command Palette** (`Tab` switches `Customization` / `Actions`) |
+| `Ctrl+Shift+P` | **Command Palette** (`Tab` switches `Customization` / `Actions`; `Space` toggles settings) |
 | `Ctrl+R` | **Fuzzy Command History Picker** (`Enter` run / `Tab` insert) |
 | `Right` / `End` / `Ctrl+F` | Accept full inline autosuggestion |
 | `Alt+Right` / `Ctrl+Right` | Accept next word / path segment of autosuggestion |
@@ -64,7 +77,7 @@ Installing the package automatically sets up:
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Alt+1`..`Alt+9` | Jump directly to tab 1..9 |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste |
-| `Ctrl+Shift+F` | Find in scrollback |
+| `Ctrl+Shift+F` | **Fuzzy Scrollback Search** (`Enter` jump / `Tab` copy; falls back to exact Find when toggled OFF) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom font in / out / reset |
 | `Ctrl+Shift+R` | Force reload Omarchy theme & font |
 | `Ctrl+Shift+B` | Cycle tab bar mode (`auto` / `always` / `never`) |
@@ -75,21 +88,24 @@ Can be edited manually or saved directly from the Command Palette (`Ctrl+Shift+P
 
 ```toml
 vanilla = false
-color-theme = "omarchy"       # omarchy | selene-nocturne | catppuccin-mocha | tokyo-night | dracula | gruvbox-dark | nord | rose-pine | vanilla
 prompt-theme = "darkblood"    # darkblood | minimal | powerline | robbyrussell | vanilla
-font-family = "VictorMono Nerd Font"  # or "omarchy", "JetBrainsMono Nerd Font", "FiraCode Nerd Font", "CaskaydiaCove Nerd Font", "Hack Nerd Font", "IosevkaTerm Nerd Font"
+# Vanilla Arch edition only:
+# color-theme = "selene-nocturne"  # catppuccin-mocha | tokyo-night | dracula | gruvbox-dark | nord | rose-pine | vanilla
+# font-family = "VictorMono Nerd Font"
 font-size = 14
 padding-x = 14
 padding-y = 12
 scrollback = 25000
 tab-bar = "auto"              # auto | always | never
+status-bar = true
 cursor-style = "block"        # block | bar | underline
 cursor-blink = true
 copy-on-select = false
 unfocused-dim = true
-shell-integration = true
 autosuggestions = true
+fuzzy-search = true
 opacity = 1.0
+blur = true                   # true = frosted blur | false = clear unblurred glass
 ```
 
 ## Build from Source
@@ -104,9 +120,12 @@ opacity = 1.0
 ### Build & Test
 
 ```sh
-bin/build               # Compiles native release binary -> build/selene
-bin/test                # Runs blood check, blood test, bin/build, and --version check
-./build/selene          # Launch Selene
+bin/build               # Compiles Omarchy release binary -> build/selene
+bin/build --arch        # Compiles Vanilla Arch release binary -> build/selene-arch
+bin/build --all         # Compiles both Omarchy and Vanilla Arch binaries
+bin/test                # Runs blood check, blood test, bin/build --all, and --version checks
+./build/selene          # Launch Selene (Omarchy edition)
+./build/selene-arch     # Launch Selene (Vanilla Arch edition)
 ./build/selene --vanilla
 ```
 

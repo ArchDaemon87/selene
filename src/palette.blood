@@ -1,5 +1,8 @@
 /// In-app Tabbed Command Palette (`Ctrl+Shift+P`, `Tab` switches between `Customization` and
 /// `Actions`) and Fuzzy Command History Picker (`Ctrl+R`) written in pure Blood (`namespace selene`).
+///
+/// Filtered lists are cached inside `PaletteState` and `HistoryPickerState` and rebuilt only when
+/// `query` or `tab` changes — zero filtering or sorting runs during frame rendering.
 namespace selene
 
 /// Top-level tab inside the Command Palette (`Tab` toggles between them).
@@ -14,13 +17,16 @@ pub enum PaletteTab {
 pub enum PaletteAction {
     ToggleVanilla,
     SaveDefaultConfig,
+    SetPromptTheme(str),
     SetFont(str),
     SetColorTheme(str),
-    SetPromptTheme(str),
     ToggleAutosuggestions,
+    ToggleFuzzySearch,
+    ToggleStatusBar,
     CycleCursorStyle,
     ToggleCursorBlink,
     CycleOpacity,
+    ToggleBackgroundBlur,
     ToggleUnfocusedDim,
     ToggleCopyOnSelect,
     CycleTabBar,
@@ -31,6 +37,7 @@ pub enum PaletteAction {
     NewTab,
     CloseTab,
     OpenHistory,
+    OpenFuzzySearch,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -46,19 +53,37 @@ pub struct PaletteItem {
     action: PaletteAction,
 }
 
-/// Active state of the Command Palette overlay.
+/// Active state of the Command Palette overlay (with cached filtered `items`).
 @derive(Eq, Show)
 pub struct PaletteState {
     tab: PaletteTab,
     query: str,
     selected: u64,
+    items: Vec<PaletteItem>,
 }
 
-/// Active state of the Fuzzy History Picker overlay (`Ctrl+R`).
+/// Active state of the Fuzzy History Picker overlay (`Ctrl+R`, with cached ranked `matches`).
 @derive(Eq, Show)
 pub struct HistoryPickerState {
     query: str,
     selected: u64,
+    matches: Vec<str>,
+}
+
+/// One non-empty line snapshotted from the active pane's scrollback or live viewport.
+@derive(Eq, Show)
+pub struct ScrollbackLine {
+    abs_row: u64,
+    text: str,
+}
+
+/// Active state of the native Fuzzy Scrollback Search overlay (`Ctrl+Shift+F`).
+@derive(Eq, Show)
+pub struct FuzzySearchState {
+    query: str,
+    selected: u64,
+    lines: Vec<ScrollbackLine>,
+    matches: Vec<ScrollbackLine>,
 }
 
 /// Modal Selene-level overlay (distinct from `ui.terminal`'s per-pane Find / SafePaste).
@@ -67,6 +92,120 @@ pub enum SeleneOverlay {
     None,
     CommandPalette(PaletteState),
     HistoryPicker(HistoryPickerState),
+    FuzzySearch(FuzzySearchState),
+}
+
+pub fn PaletteState.open(cfg: SeleneConfig, tab: PaletteTab) -> PaletteState {
+    let items: Vec<PaletteItem> = filter_palette_items(cfg, tab, "")
+    PaletteState { tab, query: "", selected: 0u64, items: move items }
+}
+
+pub fn PaletteState.refresh(mut ps: PaletteState, cfg: SeleneConfig) {
+    ps.items = filter_palette_items(cfg, ps.tab, ps.query)
+    if ps.items.len() == 0u64 {
+        ps.selected = 0u64
+    } else if ps.selected >= ps.items.len() {
+        ps.selected = ps.items.len() - 1u64
+    }
+}
+
+pub fn HistoryPickerState.open(hist: SuggestHistory) -> HistoryPickerState {
+    let matches: Vec<str> = filter_history_entries(hist, "", 40u64)
+    HistoryPickerState { query: "", selected: 0u64, matches: move matches }
+}
+
+pub fn HistoryPickerState.refresh(mut hs: HistoryPickerState, hist: SuggestHistory) {
+    hs.matches = filter_history_entries(hist, hs.query, 40u64)
+    if hs.matches.len() == 0u64 {
+        hs.selected = 0u64
+    } else if hs.selected >= hs.matches.len() {
+        hs.selected = hs.matches.len() - 1u64
+    }
+}
+
+priv const FUZZY_SEARCH_MAX_SCAN_ROWS: u64 = 8_000u64
+priv const FUZZY_SEARCH_MAX_MATCHES: u64 = 60u64
+
+/// Snapshots non-empty lines from the active terminal's scrollback + live screen (most recent
+/// `FUZZY_SEARCH_MAX_SCAN_ROWS` rows) for instant pure-Blood fuzzy search.
+pub fn collect_scrollback_lines(term: vt.Terminal) -> Vec<ScrollbackLine> {
+    let out: Vec<ScrollbackLine> = []
+    let rows: u64 = term.rows()
+    let is_alt: bool = term.is_alt_screen()
+    let sb: u64 = if is_alt { 0u64 } else { term.scrollback_len() }
+    let total: u64 = sb + rows
+    let start_abs: u64 = if total > FUZZY_SEARCH_MAX_SCAN_ROWS { total - FUZZY_SEARCH_MAX_SCAN_ROWS } else { 0u64 }
+    let abs_r: u64 = start_abs
+    while abs_r < total {
+        let raw: str = if abs_r < sb {
+            term.scrollback_row_text(abs_r)
+        } else {
+            term.row_text(abs_r - sb)
+        }
+        let clean: str = raw.trim()
+        if clean.len() > 0u64 {
+            out.push(ScrollbackLine { abs_row: abs_r, text: move clean })
+        }
+        abs_r += 1u64
+    }
+    out
+}
+
+/// Fuzzy-ranks `lines` against `query` (newest first on ties, capped at `limit`).
+pub fn filter_scrollback_lines(lines: [ScrollbackLine], query: str, limit: u64) -> Vec<ScrollbackLine> {
+    let q: str = query.trim()
+    let out: Vec<ScrollbackLine> = []
+    if q.len() == 0u64 {
+        let i: u64 = lines.len
+        while i > 0u64 && out.len() < limit {
+            i -= 1u64
+            out.push(ScrollbackLine { abs_row: lines[i].abs_row, text: lines[i].text.clone() })
+        }
+        return out
+    }
+    let top: Vec<(u64, u64)> = []
+    let i: u64 = lines.len
+    while i > 0u64 {
+        i -= 1u64
+        if fuzzy_score(q, lines[i].text) is .Some(sc) {
+            if top.len() < limit || sc > top[top.len() - 1u64].0 {
+                if top.len() < limit {
+                    top.push((sc, i))
+                } else {
+                    top[top.len() - 1u64] = (sc, i)
+                }
+                let j: u64 = top.len() - 1u64
+                while j > 0u64 && top[j - 1u64].0 < top[j].0 {
+                    let tmp: (u64, u64) = top[j - 1u64]
+                    top[j - 1u64] = top[j]
+                    top[j] = tmp
+                    j -= 1u64
+                }
+            }
+        }
+    }
+    let m: u64 = 0u64
+    while m < top.len() {
+        let idx: u64 = top[m].1
+        out.push(ScrollbackLine { abs_row: lines[idx].abs_row, text: lines[idx].text.clone() })
+        m += 1u64
+    }
+    out
+}
+
+pub fn FuzzySearchState.open(term: vt.Terminal) -> FuzzySearchState {
+    let lines: Vec<ScrollbackLine> = collect_scrollback_lines(term)
+    let matches: Vec<ScrollbackLine> = filter_scrollback_lines(lines.view_of(), "", FUZZY_SEARCH_MAX_MATCHES)
+    FuzzySearchState { query: "", selected: 0u64, lines: move lines, matches: move matches }
+}
+
+pub fn FuzzySearchState.refresh(mut fs: FuzzySearchState) {
+    fs.matches = filter_scrollback_lines(fs.lines.view_of(), fs.query, FUZZY_SEARCH_MAX_MATCHES)
+    if fs.matches.len() == 0u64 {
+        fs.selected = 0u64
+    } else if fs.selected >= fs.matches.len() {
+        fs.selected = fs.matches.len() - 1u64
+    }
 }
 
 priv fn ascii_lower(b: u8) -> u8 {
@@ -137,57 +276,68 @@ pub fn build_palette_items_for_tab(cfg: SeleneConfig, tab: PaletteTab) -> Vec<Pa
                 .Always => "ALWAYS",
                 .Never => "NEVER",
             }
-            [
+            let items: Vec<PaletteItem> = [
                 PaletteItem { label: "Save Current Settings as Default", detail: "Write ~/.config/selene/config.toml", badge: "SAVE", action: PaletteAction.SaveDefaultConfig },
-                PaletteItem { label: "Toggle Vanilla Mode", detail: "One-click raw terminal (no custom theme, prompt, or suggestions)", badge: on_off_badge(cfg.vanilla), action: PaletteAction.ToggleVanilla },
-                PaletteItem { label: "Toggle Inline Autosuggestions", detail: "Fish/Zsh-style ghost completion in any shell", badge: on_off_badge(cfg.zsh_autosuggestions), action: PaletteAction.ToggleAutosuggestions },
-                // Fonts
-                PaletteItem { label: "Font: Omarchy System Font", detail: "Follow Omarchy's active system monospace font", badge: active_badge(cfg.font_family == "omarchy"), action: PaletteAction.SetFont("omarchy") },
-                PaletteItem { label: "Font: VictorMono Nerd Font", detail: "Tall gothic elegance with cursive italics & ligatures", badge: active_badge(cfg.font_family == "VictorMono Nerd Font"), action: PaletteAction.SetFont("VictorMono Nerd Font") },
-                PaletteItem { label: "Font: JetBrainsMono Nerd Font", detail: "Balanced, ultra-legible developer favorite + ligatures", badge: active_badge(cfg.font_family == "JetBrainsMono Nerd Font"), action: PaletteAction.SetFont("JetBrainsMono Nerd Font") },
-                PaletteItem { label: "Font: FiraCode Nerd Font", detail: "Iconic programming ligatures & clean geometric glyphs", badge: active_badge(cfg.font_family == "FiraCode Nerd Font"), action: PaletteAction.SetFont("FiraCode Nerd Font") },
-                PaletteItem { label: "Font: CaskaydiaCove Nerd Font", detail: "Cascadia Code — smooth modern terminal readability", badge: active_badge(cfg.font_family == "CaskaydiaCove Nerd Font"), action: PaletteAction.SetFont("CaskaydiaCove Nerd Font") },
-                PaletteItem { label: "Font: Hack Nerd Font", detail: "Classic high-clarity Linux terminal workhorse", badge: active_badge(cfg.font_family == "Hack Nerd Font"), action: PaletteAction.SetFont("Hack Nerd Font") },
-                PaletteItem { label: "Font: IosevkaTerm Nerd Font", detail: "Sleek narrow proportions — great for split panes", badge: active_badge(cfg.font_family == "IosevkaTerm Nerd Font"), action: PaletteAction.SetFont("IosevkaTerm Nerd Font") },
-                // Color Themes
-                PaletteItem { label: "Theme: Omarchy Live Sync", detail: "Track ~/.local/state/omarchy/current/theme/colors.toml", badge: active_badge(cfg.color_theme == "omarchy"), action: PaletteAction.SetColorTheme("omarchy") },
-                PaletteItem { label: "Theme: Selene Nocturne", detail: "Obsidian indigo, moonlit cyan & blood crimson", badge: active_badge(cfg.color_theme == "selene-nocturne"), action: PaletteAction.SetColorTheme("selene-nocturne") },
-                PaletteItem { label: "Theme: Catppuccin Mocha", detail: "Soothing pastel dark palette", badge: active_badge(cfg.color_theme == "catppuccin-mocha"), action: PaletteAction.SetColorTheme("catppuccin-mocha") },
-                PaletteItem { label: "Theme: Tokyo Night", detail: "Clean dark indigo with vivid blue accents", badge: active_badge(cfg.color_theme == "tokyo-night"), action: PaletteAction.SetColorTheme("tokyo-night") },
-                PaletteItem { label: "Theme: Dracula", detail: "Classic gothic purple & cyan palette", badge: active_badge(cfg.color_theme == "dracula"), action: PaletteAction.SetColorTheme("dracula") },
-                PaletteItem { label: "Theme: Gruvbox Dark", detail: "Warm retro groove palette", badge: active_badge(cfg.color_theme == "gruvbox-dark"), action: PaletteAction.SetColorTheme("gruvbox-dark") },
-                PaletteItem { label: "Theme: Nord", detail: "Arctic north-bluish palette", badge: active_badge(cfg.color_theme == "nord"), action: PaletteAction.SetColorTheme("nord") },
-                PaletteItem { label: "Theme: Rose Pine", detail: "Muted pine, rose & iris palette", badge: active_badge(cfg.color_theme == "rose-pine"), action: PaletteAction.SetColorTheme("rose-pine") },
-                PaletteItem { label: "Theme: Vanilla Dark", detail: "Neutral minimal ANSI palette", badge: active_badge(cfg.color_theme == "vanilla"), action: PaletteAction.SetColorTheme("vanilla") },
-                // Prompt Styles
-                PaletteItem { label: "Prompt: darkblood", detail: "Two-line gothic box prompt + git branch (live)", badge: active_badge(cfg.prompt_theme == "darkblood"), action: PaletteAction.SetPromptTheme("darkblood") },
-                PaletteItem { label: "Prompt: minimal", detail: "Clean single-line Starship/Pure style + command timer (live)", badge: active_badge(cfg.prompt_theme == "minimal"), action: PaletteAction.SetPromptTheme("minimal") },
-                PaletteItem { label: "Prompt: powerline", detail: "Powerline arrow segments with Nerd Font glyphs (live)", badge: active_badge(cfg.prompt_theme == "powerline"), action: PaletteAction.SetPromptTheme("powerline") },
-                PaletteItem { label: "Prompt: robbyrussell", detail: "Classic compact Oh My Zsh single-line prompt (live)", badge: active_badge(cfg.prompt_theme == "robbyrussell"), action: PaletteAction.SetPromptTheme("robbyrussell") },
-                PaletteItem { label: "Prompt: vanilla", detail: "Restore your shell's own original prompt (live)", badge: active_badge(cfg.prompt_theme == "vanilla"), action: PaletteAction.SetPromptTheme("vanilla") },
-                // Appearance & Behavior Toggles
-                PaletteItem { label: "Cycle Cursor Style", detail: "Block / Bar / Underline", badge: cfg.cursor_style.to_str(), action: PaletteAction.CycleCursorStyle },
-                PaletteItem { label: "Toggle Cursor Blink", detail: "Enable or disable steady cursor", badge: on_off_badge(cfg.cursor_blink), action: PaletteAction.ToggleCursorBlink },
-                PaletteItem { label: "Cycle Background Opacity", detail: "100% / 92% / 85% (for Hyprland blur)", badge: move op_badge, action: PaletteAction.CycleOpacity },
-                PaletteItem { label: "Toggle Unfocused Pane Dimming", detail: "Subtly dim inactive split panes", badge: on_off_badge(cfg.unfocused_dim), action: PaletteAction.ToggleUnfocusedDim },
-                PaletteItem { label: "Toggle Copy on Select", detail: "Automatically copy highlighted terminal text", badge: on_off_badge(cfg.copy_on_select), action: PaletteAction.ToggleCopyOnSelect },
-                PaletteItem { label: "Cycle Tab Bar Visibility", detail: "Ctrl+Shift+B — Auto / Always / Never", badge: tab_badge, action: PaletteAction.CycleTabBar },
+                PaletteItem { label: "Toggle Vanilla Mode", detail: "One-click raw terminal (no prompt override, status bar, or suggestions)", badge: on_off_badge(cfg.vanilla), action: PaletteAction.ToggleVanilla },
+                // Native Blood Prompt Styles (rendered natively by `selene prompt`)
+                PaletteItem { label: "Prompt: Darkblood", detail: "Classic two-line blood-red bracket prompt with zero-fork Git branch", badge: active_badge(cfg.prompt_theme == "darkblood"), action: PaletteAction.SetPromptTheme("darkblood") },
+                PaletteItem { label: "Prompt: Minimal", detail: "Clean one-line path, Git branch, and ❯ indicator", badge: active_badge(cfg.prompt_theme == "minimal"), action: PaletteAction.SetPromptTheme("minimal") },
+                PaletteItem { label: "Prompt: Powerline", detail: "Bold segmented Powerline pills with Nerd Font Git glyph", badge: active_badge(cfg.prompt_theme == "powerline"), action: PaletteAction.SetPromptTheme("powerline") },
+                PaletteItem { label: "Prompt: Robbyrussell", detail: "Classic Oh-My-Zsh arrow, basename, and git:(branch)", badge: active_badge(cfg.prompt_theme == "robbyrussell"), action: PaletteAction.SetPromptTheme("robbyrussell") },
+                PaletteItem { label: "Prompt: Vanilla (Shell Default)", detail: "Leave your native shell prompt (e.g. Starship / bashrc) untouched", badge: active_badge(cfg.prompt_theme == "vanilla"), action: PaletteAction.SetPromptTheme("vanilla") },
+                // Native Features
+                PaletteItem { label: "Toggle Inline Autosuggestions", detail: "Native pure-Blood keystroke ghost completion (any shell/prompt)", badge: on_off_badge(cfg.autosuggestions), action: PaletteAction.ToggleAutosuggestions },
+                PaletteItem { label: "Toggle Fuzzy Scrollback Search", detail: "Ctrl+Shift+F — fuzzy search scrollback (OFF falls back to exact Find)", badge: on_off_badge(cfg.fuzzy_search), action: PaletteAction.ToggleFuzzySearch },
+                PaletteItem { label: "Toggle Native Status Bar", detail: "GPU bottom strip showing CWD, git branch, and active mode", badge: on_off_badge(cfg.status_bar), action: PaletteAction.ToggleStatusBar },
             ]
+            if cfg.edition == SeleneEdition.VanillaArch {
+                // Fonts (Vanilla Arch build only — Omarchy manages fonts globally)
+                items.push(PaletteItem { label: "Font: VictorMono Nerd Font", detail: "Tall gothic elegance with cursive italics & ligatures", badge: active_badge(cfg.font_family == "VictorMono Nerd Font"), action: PaletteAction.SetFont("VictorMono Nerd Font") })
+                items.push(PaletteItem { label: "Font: JetBrainsMono Nerd Font", detail: "Balanced, ultra-legible developer favorite + ligatures", badge: active_badge(cfg.font_family == "JetBrainsMono Nerd Font"), action: PaletteAction.SetFont("JetBrainsMono Nerd Font") })
+                items.push(PaletteItem { label: "Font: FiraCode Nerd Font", detail: "Iconic programming ligatures & clean geometric glyphs", badge: active_badge(cfg.font_family == "FiraCode Nerd Font"), action: PaletteAction.SetFont("FiraCode Nerd Font") })
+                items.push(PaletteItem { label: "Font: CaskaydiaCove Nerd Font", detail: "Cascadia Code — smooth modern terminal readability", badge: active_badge(cfg.font_family == "CaskaydiaCove Nerd Font"), action: PaletteAction.SetFont("CaskaydiaCove Nerd Font") })
+                items.push(PaletteItem { label: "Font: Hack Nerd Font", detail: "Classic high-clarity Linux terminal workhorse", badge: active_badge(cfg.font_family == "Hack Nerd Font"), action: PaletteAction.SetFont("Hack Nerd Font") })
+                items.push(PaletteItem { label: "Font: IosevkaTerm Nerd Font", detail: "Sleek narrow proportions — great for split panes", badge: active_badge(cfg.font_family == "IosevkaTerm Nerd Font"), action: PaletteAction.SetFont("IosevkaTerm Nerd Font") })
+                // Color Themes (Vanilla Arch build only — Omarchy manages themes globally)
+                items.push(PaletteItem { label: "Theme: Selene Nocturne", detail: "Obsidian indigo, moonlit cyan & blood crimson", badge: active_badge(cfg.color_theme == "selene-nocturne"), action: PaletteAction.SetColorTheme("selene-nocturne") })
+                items.push(PaletteItem { label: "Theme: Catppuccin Mocha", detail: "Soothing pastel dark palette", badge: active_badge(cfg.color_theme == "catppuccin-mocha"), action: PaletteAction.SetColorTheme("catppuccin-mocha") })
+                items.push(PaletteItem { label: "Theme: Tokyo Night", detail: "Clean dark indigo with vivid blue accents", badge: active_badge(cfg.color_theme == "tokyo-night"), action: PaletteAction.SetColorTheme("tokyo-night") })
+                items.push(PaletteItem { label: "Theme: Dracula", detail: "Classic gothic purple & cyan palette", badge: active_badge(cfg.color_theme == "dracula"), action: PaletteAction.SetColorTheme("dracula") })
+                items.push(PaletteItem { label: "Theme: Gruvbox Dark", detail: "Warm retro groove palette", badge: active_badge(cfg.color_theme == "gruvbox-dark"), action: PaletteAction.SetColorTheme("gruvbox-dark") })
+                items.push(PaletteItem { label: "Theme: Nord", detail: "Arctic north-bluish palette", badge: active_badge(cfg.color_theme == "nord"), action: PaletteAction.SetColorTheme("nord") })
+                items.push(PaletteItem { label: "Theme: Rose Pine", detail: "Muted pine, rose & iris palette", badge: active_badge(cfg.color_theme == "rose-pine"), action: PaletteAction.SetColorTheme("rose-pine") })
+                items.push(PaletteItem { label: "Theme: Vanilla Dark", detail: "Neutral minimal ANSI palette", badge: active_badge(cfg.color_theme == "vanilla"), action: PaletteAction.SetColorTheme("vanilla") })
+            }
+            // Appearance & Behavior Toggles
+            items.push(PaletteItem { label: "Cycle Cursor Style", detail: "Block / Bar / Underline", badge: cfg.cursor_style.to_str(), action: PaletteAction.CycleCursorStyle })
+            items.push(PaletteItem { label: "Toggle Cursor Blink", detail: "Enable or disable steady cursor", badge: on_off_badge(cfg.cursor_blink), action: PaletteAction.ToggleCursorBlink })
+            items.push(PaletteItem { label: "Cycle Window Opacity", detail: "100% / 92% / 85% / 75% (live Hyprland translucency)", badge: move op_badge, action: PaletteAction.CycleOpacity })
+            items.push(PaletteItem { label: "Toggle Background Blur", detail: "Switch between blurred frosted glass and clear sharp transparency", badge: if cfg.bg_blur { "BLUR" } else { "CLEAR" }, action: PaletteAction.ToggleBackgroundBlur })
+            items.push(PaletteItem { label: "Toggle Unfocused Pane Dimming", detail: "Subtly dim inactive split panes", badge: on_off_badge(cfg.unfocused_dim), action: PaletteAction.ToggleUnfocusedDim })
+            items.push(PaletteItem { label: "Toggle Copy on Select", detail: "Automatically copy highlighted terminal text", badge: on_off_badge(cfg.copy_on_select), action: PaletteAction.ToggleCopyOnSelect })
+            items.push(PaletteItem { label: "Cycle Tab Bar Visibility", detail: "Ctrl+Shift+B — Auto / Always / Never", badge: tab_badge, action: PaletteAction.CycleTabBar })
+            items
         }
-        .Actions => [
-            PaletteItem { label: "Split Pane Right", detail: "Ctrl+Shift+D — side-by-side split", badge: "SPLIT", action: PaletteAction.SplitRight },
-            PaletteItem { label: "Split Pane Down", detail: "Ctrl+Shift+E — stacked split", badge: "SPLIT", action: PaletteAction.SplitDown },
-            PaletteItem { label: "Toggle Split Pane Zoom", detail: "Ctrl+Shift+Z — expand active pane full screen", badge: "ZOOM", action: PaletteAction.ToggleZoom },
-            PaletteItem { label: "Close Active Split Pane", detail: "Ctrl+Shift+X — close focused split", badge: "", action: PaletteAction.ClosePane },
-            PaletteItem { label: "New Tab", detail: "Ctrl+Shift+T — inherits active working directory", badge: "TAB", action: PaletteAction.NewTab },
-            PaletteItem { label: "Close Tab", detail: "Ctrl+Shift+W — close active tab", badge: "", action: PaletteAction.CloseTab },
-            PaletteItem { label: "Open Fuzzy History Picker", detail: "Ctrl+R — search and run past commands", badge: "HIST", action: PaletteAction.OpenHistory },
-            PaletteItem { label: "Zoom Font In", detail: "Ctrl+= — increase font size by 1 pt", badge: "+", action: PaletteAction.ZoomIn },
-            PaletteItem { label: "Zoom Font Out", detail: "Ctrl+- — decrease font size by 1 pt", badge: "-", action: PaletteAction.ZoomOut },
-            PaletteItem { label: "Reset Font Size", detail: "Ctrl+0 — restore Omarchy base font size", badge: "0", action: PaletteAction.ZoomReset },
-            PaletteItem { label: "Reload Omarchy Theme & Font", detail: "Ctrl+Shift+R — re-sync colors.toml & shell.toml", badge: "SYNC", action: PaletteAction.ReloadOmarchy },
-            PaletteItem { label: "Save Current Settings as Default", detail: "Write ~/.config/selene/config.toml", badge: "SAVE", action: PaletteAction.SaveDefaultConfig },
-        ],
+        .Actions => {
+            let actions: Vec<PaletteItem> = [
+                PaletteItem { label: "Split Pane Right", detail: "Ctrl+Shift+D — side-by-side split", badge: "SPLIT", action: PaletteAction.SplitRight },
+                PaletteItem { label: "Split Pane Down", detail: "Ctrl+Shift+E — stacked split", badge: "SPLIT", action: PaletteAction.SplitDown },
+                PaletteItem { label: "Toggle Split Pane Zoom", detail: "Ctrl+Shift+Z — expand active pane full screen", badge: "ZOOM", action: PaletteAction.ToggleZoom },
+                PaletteItem { label: "Close Active Split Pane", detail: "Ctrl+Shift+X — close focused split", badge: "", action: PaletteAction.ClosePane },
+                PaletteItem { label: "New Tab", detail: "Ctrl+Shift+T — inherits active working directory", badge: "TAB", action: PaletteAction.NewTab },
+                PaletteItem { label: "Close Tab", detail: "Ctrl+Shift+W — close active tab", badge: "", action: PaletteAction.CloseTab },
+                PaletteItem { label: "Open Fuzzy History Picker", detail: "Ctrl+R — search and run past commands", badge: "HIST", action: PaletteAction.OpenHistory },
+                PaletteItem { label: "Open Fuzzy Scrollback Search", detail: "Ctrl+Shift+F — fuzzy jump & copy from terminal scrollback", badge: "FIND", action: PaletteAction.OpenFuzzySearch },
+                PaletteItem { label: "Zoom Font In", detail: "Ctrl+= — increase font size by 1 pt", badge: "+", action: PaletteAction.ZoomIn },
+                PaletteItem { label: "Zoom Font Out", detail: "Ctrl+- — decrease font size by 1 pt", badge: "-", action: PaletteAction.ZoomOut },
+                PaletteItem { label: "Reset Font Size", detail: "Ctrl+0 — restore base font size", badge: "0", action: PaletteAction.ZoomReset },
+            ]
+            if cfg.edition == SeleneEdition.Omarchy {
+                actions.push(PaletteItem { label: "Reload Omarchy Theme & Font", detail: "Ctrl+Shift+R — re-sync colors.toml & shell.toml", badge: "SYNC", action: PaletteAction.ReloadOmarchy })
+            }
+            actions.push(PaletteItem { label: "Save Current Settings as Default", detail: "Write ~/.config/selene/config.toml", badge: "SAVE", action: PaletteAction.SaveDefaultConfig })
+            actions
+        }
     }
 }
 
@@ -199,14 +349,14 @@ pub fn filter_palette_items(cfg: SeleneConfig, tab: PaletteTab, query: str) -> V
     let scored: Vec<(u64, u64)> = []
     let i: u64 = 0u64
     while i < all.len() {
-        let lbl_score: Option<u64> = fuzzy_score(q, all[i].label)
-        let hay: str = all[i].label.clone()
-        hay.push(" ")
-        hay.push(all[i].detail)
-        let combined: Option<u64> = fuzzy_score(q, hay)
-        let best: Option<u64> = match lbl_score {
+        let best: Option<u64> = match fuzzy_score(q, all[i].label) {
             .Some(ls) => .Some(ls + 120u64),
-            .None => combined,
+            .None => {
+                let hay: str = all[i].label.clone()
+                hay.push(" ")
+                hay.push(all[i].detail)
+                fuzzy_score(q, hay)
+            }
         }
         if best is .Some(sc) {
             scored.push((sc, i))
@@ -243,13 +393,16 @@ pub fn clone_palette_action(a: PaletteAction) -> PaletteAction {
     match a {
         .ToggleVanilla => PaletteAction.ToggleVanilla,
         .SaveDefaultConfig => PaletteAction.SaveDefaultConfig,
+        .SetPromptTheme(s) => PaletteAction.SetPromptTheme(s.clone()),
         .SetFont(s) => PaletteAction.SetFont(s.clone()),
         .SetColorTheme(s) => PaletteAction.SetColorTheme(s.clone()),
-        .SetPromptTheme(s) => PaletteAction.SetPromptTheme(s.clone()),
         .ToggleAutosuggestions => PaletteAction.ToggleAutosuggestions,
+        .ToggleFuzzySearch => PaletteAction.ToggleFuzzySearch,
+        .ToggleStatusBar => PaletteAction.ToggleStatusBar,
         .CycleCursorStyle => PaletteAction.CycleCursorStyle,
         .ToggleCursorBlink => PaletteAction.ToggleCursorBlink,
         .CycleOpacity => PaletteAction.CycleOpacity,
+        .ToggleBackgroundBlur => PaletteAction.ToggleBackgroundBlur,
         .ToggleUnfocusedDim => PaletteAction.ToggleUnfocusedDim,
         .ToggleCopyOnSelect => PaletteAction.ToggleCopyOnSelect,
         .CycleTabBar => PaletteAction.CycleTabBar,
@@ -260,6 +413,7 @@ pub fn clone_palette_action(a: PaletteAction) -> PaletteAction {
         .NewTab => PaletteAction.NewTab,
         .CloseTab => PaletteAction.CloseTab,
         .OpenHistory => PaletteAction.OpenHistory,
+        .OpenFuzzySearch => PaletteAction.OpenFuzzySearch,
         .ZoomIn => PaletteAction.ZoomIn,
         .ZoomOut => PaletteAction.ZoomOut,
         .ZoomReset => PaletteAction.ZoomReset,
@@ -267,17 +421,43 @@ pub fn clone_palette_action(a: PaletteAction) -> PaletteAction {
     }
 }
 
-/// Filters command history most-recent-first by `query` (up to `limit` matches) for `Ctrl+R`.
+/// Filters command history by `query` (ranked by `fuzzy_score`, recency tie-break, up to `limit`).
 pub fn filter_history_entries(hist: SuggestHistory, query: str, limit: u64) -> Vec<str> {
     let q: str = query.trim()
     let out: Vec<str> = []
-    let i: u64 = hist.entries.len()
-    while i > 0u64 && out.len() < limit {
-        i -= 1u64
-        let cmd: str = hist.entries[i]
-        if q.len() == 0u64 || (fuzzy_score(q, cmd) is .Some(_)) {
-            out.push(cmd.clone())
+    if q.len() == 0u64 {
+        let i: u64 = hist.entries.len()
+        while i > 0u64 && out.len() < limit {
+            i -= 1u64
+            out.push(hist.entries[i].clone())
         }
+        return out
+    }
+    let top: Vec<(u64, u64)> = []
+    let i: u64 = hist.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if fuzzy_score(q, hist.entries[i]) is .Some(sc) {
+            if top.len() < limit || sc > top[top.len() - 1u64].0 {
+                if top.len() < limit {
+                    top.push((sc, i))
+                } else {
+                    top[top.len() - 1u64] = (sc, i)
+                }
+                let j: u64 = top.len() - 1u64
+                while j > 0u64 && top[j - 1u64].0 < top[j].0 {
+                    let tmp: (u64, u64) = top[j - 1u64]
+                    top[j - 1u64] = top[j]
+                    top[j] = tmp
+                    j -= 1u64
+                }
+            }
+        }
+    }
+    let m: u64 = 0u64
+    while m < top.len() {
+        out.push(hist.entries[top[m].1].clone())
+        m += 1u64
     }
     out
 }

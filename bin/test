@@ -6,5 +6,6 @@ cd "$root"
 
 blood check
 blood test "$@"
-"$root/bin/build"
+"$root/bin/build" --all
 "$root/build/selene" --version
+"$root/build/selene-arch" --version

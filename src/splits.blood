@@ -40,15 +40,6 @@ pub struct PaneRect {
     h: f32,
 }
 
-/// Computed logical rectangle of one 1 pt divider line between split panes.
-@derive(Copy, Eq, Show)
-pub struct DividerRect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
 /// Flat arena binary split tree owned by each `Tab`.
 @derive(Eq, Show)
 pub struct SplitTree {
@@ -96,6 +87,37 @@ priv fn first_leaf_in(tree: SplitTree, node_idx: u64) -> Option<u64> {
     }
 }
 
+priv fn compact_walk(old_nodes: [SplitNode], idx: u64, mut new_nodes: Vec<SplitNode>) -> u64 {
+    if idx >= old_nodes.len {
+        let out_idx: u64 = new_nodes.len()
+        new_nodes.push(SplitNode.Leaf(0u64))
+        return out_idx
+    }
+    match old_nodes[idx] {
+        .Leaf(pid) => {
+            let out_idx: u64 = new_nodes.len()
+            new_nodes.push(SplitNode.Leaf(pid))
+            out_idx
+        }
+        .Split { dir, ratio, first, second } => {
+            let out_idx: u64 = new_nodes.len()
+            new_nodes.push(SplitNode.Leaf(0u64))
+            let nf: u64 = compact_walk(old_nodes, first, mut new_nodes)
+            let ns: u64 = compact_walk(old_nodes, second, mut new_nodes)
+            new_nodes[out_idx] = SplitNode.Split { dir, ratio, first: nf, second: ns }
+            out_idx
+        }
+    }
+}
+
+/// Reclaims unreachable orphaned arena slots after `remove_pane`.
+priv fn SplitTree.compact(mut tree: SplitTree) {
+    let compacted: Vec<SplitNode> = []
+    let new_root: u64 = compact_walk(tree.nodes.view_of(), tree.root, mut compacted)
+    tree.nodes = move compacted
+    tree.root = new_root
+}
+
 /// Removes `target_pane_id` from the tree, collapsing its parent split into its sibling.
 /// Returns the `pane_id` to focus next, or `.None` if `target_pane_id` was the last pane in the tab.
 pub fn SplitTree.remove_pane(mut tree: SplitTree, target_pane_id: u64) -> Option<u64> {
@@ -118,12 +140,16 @@ pub fn SplitTree.remove_pane(mut tree: SplitTree, target_pane_id: u64) -> Option
                 if first_is_target && second < tree.nodes.len() {
                     let sib: SplitNode = tree.nodes[second]
                     tree.nodes[cur] = sib
-                    return first_leaf_in(tree, cur)
+                    let next: Option<u64> = first_leaf_in(tree, cur)
+                    tree.compact()
+                    return next
                 }
                 if second_is_target && first < tree.nodes.len() {
                     let sib: SplitNode = tree.nodes[first]
                     tree.nodes[cur] = sib
-                    return first_leaf_in(tree, cur)
+                    let next: Option<u64> = first_leaf_in(tree, cur)
+                    tree.compact()
+                    return next
                 }
                 stack.push(first)
                 stack.push(second)
@@ -141,7 +167,6 @@ priv fn layout_walk(
     w: f32,
     h: f32,
     mut panes_out: Vec<PaneRect>,
-    mut divs_out: Vec<DividerRect>,
 ) {
     if node_idx >= tree.nodes.len() || !(w > 0.0) || !(h > 0.0) { return }
     match tree.nodes[node_idx] {
@@ -155,24 +180,22 @@ priv fn layout_walk(
                     let usable: f32 = if w > SPLIT_DIVIDER_PT { w - SPLIT_DIVIDER_PT } else { w }
                     let w1: f32 = usable * r
                     let w2: f32 = usable - w1
-                    divs_out.push(DividerRect { x: x + w1, y, w: SPLIT_DIVIDER_PT, h })
-                    layout_walk(tree, first, x, y, w1, h, mut panes_out, mut divs_out)
-                    layout_walk(tree, second, x + w1 + SPLIT_DIVIDER_PT, y, w2, h, mut panes_out, mut divs_out)
+                    layout_walk(tree, first, x, y, w1, h, mut panes_out)
+                    layout_walk(tree, second, x + w1 + SPLIT_DIVIDER_PT, y, w2, h, mut panes_out)
                 }
                 .Vertical => {
                     let usable: f32 = if h > SPLIT_DIVIDER_PT { h - SPLIT_DIVIDER_PT } else { h }
                     let h1: f32 = usable * r
                     let h2: f32 = usable - h1
-                    divs_out.push(DividerRect { x, y: y + h1, w, h: SPLIT_DIVIDER_PT })
-                    layout_walk(tree, first, x, y, w, h1, mut panes_out, mut divs_out)
-                    layout_walk(tree, second, x, y + h1 + SPLIT_DIVIDER_PT, w, h2, mut panes_out, mut divs_out)
+                    layout_walk(tree, first, x, y, w, h1, mut panes_out)
+                    layout_walk(tree, second, x, y + h1 + SPLIT_DIVIDER_PT, w, h2, mut panes_out)
                 }
             }
         }
     }
 }
 
-/// Computes all visible pane rectangles and divider lines inside `(x, y, w, h)`.
+/// Computes all visible pane rectangles inside `(x, y, w, h)`.
 /// When `zoomed_pane_id` is `.Some(pid)`, that pane fills the entire viewport alone.
 pub fn compute_split_layout(
     tree: SplitTree,
@@ -181,15 +204,14 @@ pub fn compute_split_layout(
     w: f32,
     h: f32,
     zoomed_pane_id: Option<u64>,
-) -> (Vec<PaneRect>, Vec<DividerRect>) {
+) -> Vec<PaneRect> {
     let panes: Vec<PaneRect> = []
-    let divs: Vec<DividerRect> = []
     if zoomed_pane_id is .Some(pid) {
         panes.push(PaneRect { pane_id: pid, x, y, w, h })
-        return (move panes, move divs)
+        return panes
     }
-    layout_walk(tree, tree.root, x, y, w, h, mut panes, mut divs)
-    (move panes, move divs)
+    layout_walk(tree, tree.root, x, y, w, h, mut panes)
+    panes
 }
 
 /// Returns the `PaneRect` containing point `(px, py)`.

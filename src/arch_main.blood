@@ -1,0 +1,15 @@
+/// Standalone Vanilla Arch Linux entry point for Selene (`namespace selene.arch`).
+/// Built via `blood build --release selene.arch.main -o build/selene-arch`.
+namespace selene.arch
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        ui.WindowHost,
+        pty.PtySys,
+        ui.terminal.KittyTransferSys,
+    } {
+        selene.run_selene(selene.SeleneEdition.VanillaArch)
+    }
+}
