@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.1.0-beta)"
+        description: "Release tag to build (e.g. v0.1.1-beta)"
         required: true
-        default: "v0.1.0-beta"
+        default: "v0.1.1-beta"
 
 permissions:
   contents: write
@@ -33,11 +33,11 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
-      - name: Install pinned Blood compiler (v0.0.26)
+      - name: Install pinned Blood compiler (v0.0.30)
         run: |
           mkdir -p /opt/blood
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
           tar -xzf /tmp/blood.tar.gz -C /opt/blood
           rm -f /tmp/blood.tar.gz
           blood_bin="$(find /opt/blood -maxdepth 3 -name blood -type f | head -n 1)"
@@ -123,6 +123,7 @@ jobs:
             'hicolor-icon-theme'
           )
           optdepends=(
+            'noto-fonts-emoji: Color emoji rendering via Linux BGRA8 GPU glyph atlas'
             'ttf-jetbrains-mono-nerd: JetBrainsMono Nerd Font (Omarchy system default)'
             'ttf-victor-mono-nerd: VictorMono Nerd Font (cursive italics default)'
             'ttf-firacode-nerd: FiraCode Nerd Font'
@@ -199,6 +200,7 @@ jobs:
           - Core Wayland/Vulkan runtime dependencies (\`wayland\`, \`libxkbcommon\`, \`libxcb\`, \`harfbuzz\`, \`fontconfig\`, \`freetype2\`, \`vulkan-icd-loader\`, \`hicolor-icon-theme\`)
 
           ### Highlights
+          - **Blood 0.0.30 Linux Wayland/Vulkan Upgrades:** Native color emoji rendering via BGRA8 GPU glyph atlas, native Wayland fractional scaling (\`wp_fractional_scale_v1\` + \`wp_viewporter\` + \`wl_compositor\` v6), smooth eased mouse-wheel scrolling, fixed 1-based \`SgrPixel\` (1016) mouse coordinates, proper \`Ctrl-J\` decoding, and 1024-slot Kitty graphics.
           - **Tabbed Command Palette (\`Ctrl+Shift+P\`, \`Tab\` switches tabs):** Split into **Customization** and **Actions** with fuzzy search and **Save Current Settings as Default** (\`~/.config/selene/config.toml\`).
           - **One-Click Vanilla Mode (\`--vanilla\` or Command Palette):** Instantly strip custom themes, prompts, autosuggestions, and dimming for a completely raw terminal.
           - **Built-in Color Palettes:** Live Omarchy theme sync (\`~/.local/state/omarchy/current/theme/colors.toml\`) plus \`selene-nocturne\`, \`catppuccin-mocha\`, \`tokyo-night\`, \`dracula\`, \`gruvbox-dark\`, \`nord\`, \`rose-pine\`, and \`vanilla\`.
