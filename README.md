@@ -54,7 +54,7 @@ sudo pacman -U ./selene-arch-0.1.3beta-1-x86_64.pkg.tar.zst
 
 Installing the package automatically sets up:
 - **Native binary & bundled WebGPU runtime:** `/usr/bin/selene` linked privately to `/usr/lib/selene/libwgpu_native.so` (zero `LD_LIBRARY_PATH` leakage into child shells)
-- **Desktop integration:** App launcher entry (`/usr/share/applications/selene.desktop` with `X-Omarchy-Dock-Click=new`), edition-specific 512×512 PNG icon (`/usr/share/icons/hicolor/512x512/apps/selene.png` — Omarchy or Arch themed), and MIT license
+- **Desktop integration:** App launcher entry (`/usr/share/applications/selene.desktop` with `X-Omarchy-Dock-Click=new`), edition-specific 512×512 PNG icon (`/usr/share/icons/hicolor/512x512/apps/selene-terminal.png` — Omarchy or Arch themed), and MIT license
 - **Core Wayland/Vulkan dependencies:** `wayland`, `libxkbcommon`, `libxcb`, `harfbuzz`, `fontconfig`, `freetype2`, `vulkan-icd-loader`, and `hicolor-icon-theme`
 
 *(If you previously installed Selene manually into `~/.local/bin/selene` or `~/.local/share/applications/selene.desktop`, remove those local copies so the system package is not shadowed.)*

@@ -163,7 +163,7 @@ jobs:
             patchelf --set-rpath '\$ORIGIN/../lib/selene' "\$pkgdir/usr/bin/selene"
 
             install -Dm644 "\$stage/selene.desktop" "\$pkgdir/usr/share/applications/selene.desktop"
-            install -Dm644 "\$stage/selene.png" "\$pkgdir/usr/share/icons/hicolor/512x512/apps/selene.png"
+            install -Dm644 "\$stage/selene.png" "\$pkgdir/usr/share/icons/hicolor/512x512/apps/selene-terminal.png"
             install -Dm644 "\$stage/LICENSE" "\$pkgdir/usr/share/licenses/${PKGNAME}/LICENSE"
           }
           EOF
