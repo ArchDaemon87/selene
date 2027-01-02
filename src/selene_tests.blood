@@ -400,7 +400,9 @@ test "native keystroke-tracked autosuggestions work with any prompt (Starship/pl
     })
     // Dismissed prefix suppresses cleanly
     assert compute_ghost_from_typed(pane, "sudo p", hist, "sudo p") == .None
-    // Screen-echo mismatch (e.g., running command or different prompt text) suppresses cleanly
+    // Screen-echo mismatch (e.g., running command or un-echoed password) suppresses both ghost & history recording
+    assert can_record_typed_command(pane, "sudo p")
+    assert !can_record_typed_command(pane, "hidden-secret")
     assert compute_ghost_from_typed(pane, "git st", hist, "") == .None
 
     // Password prompt suppresses cleanly

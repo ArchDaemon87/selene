@@ -117,7 +117,7 @@ pub fn normalize_history_line(raw: str) -> Option<str> {
     }
     if cmd.len() == 0u64 || cmd.len() > SUGGEST_MAX_CMD_LEN { return .None }
     if cmd.byte(0u64) == 32u8 || cmd.byte(0u64) == 9u8 { return .None }
-    if cmd.starts_with("┌[") || cmd.starts_with("└[") { return .None }
+    if cmd.starts_with("┌[") || cmd.starts_with("└[") || cmd.starts_with("[sudo]") { return .None }
     .Some(move cmd)
 }
 
@@ -440,6 +440,21 @@ priv fn screen_echo_matches_typed(term: vt.Terminal, row: u64, col: u64, typed: 
     // Soft-wrapped line: verify the full prefix on the cursor row matches the tail of `typed`
     let echoed_tail: str = collect_row_range_text(term, row, 0u64, col)
     echoed_tail.len() > 0u64 && typed.ends_with(echoed_tail)
+}
+
+/// Verifies that `typed` was actually echoed on the visible primary screen immediately before the
+/// cursor — preventing hidden password inputs (`sudo`, `ssh`, `gpg`) from ever entering history.
+pub fn can_record_typed_command(pane: ui.terminal.PaneState, typed: str) -> bool {
+    if typed.trim().len() == 0u64 { return false }
+    if pane.is_password_input() { return false }
+    if !(pane.snap.screen == vt.ActiveScreen.Primary) { return false }
+    let (row, col): (u64, u64) = match pane.snap.cursor {
+        .Visible { row, col, .. } => (row, col),
+        .Hidden => return false,
+        .ScrolledAway => return false,
+    }
+    if row >= pane.snap.size.rows || col == 0u64 || col > pane.snap.size.cols { return false }
+    screen_echo_matches_typed(pane.term, row, col, typed)
 }
 
 /// Computes the active ghost suggestion directly from Selene's native keystroke-tracked `typed_buf`,

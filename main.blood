@@ -1267,11 +1267,9 @@ priv fn handle_modal_overlay_event(
     now_ns: u64,
 ) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if ev.kind == ui.engine.EV_TEXT {
-        // On Customization tab, Space toggles settings via EV_KEY rather than typing into filter query
+        // Space is delivered as EV_KEY(32) on Linux; handle it uniformly in EV_KEY below.
         if ev.b == 32i32 {
-            if app.overlay is SeleneOverlay.CommandPalette(PaletteState { tab: PaletteTab.Customization, .. }) {
-                return false
-            }
+            return false
         }
         if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
             return append_overlay_query(mut app, std.text.from_scalar(ev.b.to_u32()))
@@ -1358,6 +1356,9 @@ priv fn handle_modal_overlay_event(
                 }
                 return false
             }
+            if ps.tab == PaletteTab.Actions && ev.a == 32i32 {
+                return append_overlay_query(mut app, " ")
+            }
             if ps.tab == PaletteTab.Actions && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32) {
                 let count: u64 = ps.items.len()
                 if count > 0u64 {
@@ -1373,6 +1374,9 @@ priv fn handle_modal_overlay_event(
             false
         }
         .HistoryPicker(hs) => {
+            if ev.a == 32i32 {
+                return append_overlay_query(mut app, " ")
+            }
             if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 || ev.a == ui.engine.HOST_KEY_TAB {
                 let run_now: bool = ev.a != ui.engine.HOST_KEY_TAB
                 let count: u64 = hs.matches.len()
@@ -1407,6 +1411,9 @@ priv fn handle_modal_overlay_event(
             false
         }
         .FuzzySearch(fs) => {
+            if ev.a == 32i32 {
+                return append_overlay_query(mut app, " ")
+            }
             if ev.a == ui.engine.HOST_KEY_ENTER || ev.a == 10i32 || ev.a == ui.engine.HOST_KEY_TAB {
                 let copy_only: bool = ev.a == ui.engine.HOST_KEY_TAB
                 let count: u64 = fs.matches.len()
@@ -1607,7 +1614,9 @@ priv fn handle_host_event(
                 if !app.config.demo && !app.tabs[ti].panes[pi].exited {
                     if app.tabs[ti].panes[pi].typed_buf.trim().len() > 0u64 {
                         let cmd: str = app.tabs[ti].panes[pi].typed_buf.clone()
-                        app.history.record_and_persist(cmd)
+                        if can_record_typed_command(app.tabs[ti].panes[pi].pane, cmd) {
+                            app.history.record_and_persist(cmd)
+                        }
                     }
                     // Refresh pure-Blood .git/HEAD branch on Enter (picks up git checkout/switch)
                     app.tabs[ti].panes[pi].git_branch = read_git_branch(app.tabs[ti].panes[pi].cwd)
@@ -1615,6 +1624,13 @@ priv fn handle_host_event(
                 app.tabs[ti].panes[pi].typed_buf = ""
                 app.tabs[ti].panes[pi].ghost = .None
                 app.tabs[ti].panes[pi].dismissed_prefix = ""
+            } else if ev.a == 32i32 && no_mods {
+                // Linux pkg/ui delivers Space as named EV_KEY(32) rather than EV_TEXT(32)
+                if can_track_typed_input(app.tabs[ti].panes[pi].pane, app.tabs[ti].panes[pi].exited, pane_overlay_open)
+                    && app.tabs[ti].panes[pi].typed_buf.len() < SUGGEST_MAX_CMD_LEN
+                {
+                    app.tabs[ti].panes[pi].typed_buf.push(" ")
+                }
             } else if (ev.a == ui.engine.HOST_KEY_BACKSPACE || ev.a == 8i32) && no_mods {
                 app.tabs[ti].panes[pi].typed_buf = without_last_char(app.tabs[ti].panes[pi].typed_buf)
             } else if ctrl_only && (ev.a == 119i32 || ev.a == 87i32) {
@@ -1684,9 +1700,10 @@ priv fn handle_host_event(
     }
 
     // Track printable keystrokes / IME commits directly into active pane's typed_buf
+    // (Space is tracked via EV_KEY(32) above so Linux and macOS never duplicate or drop spaces)
     let trackable: bool = can_track_typed_input(app.tabs[ti].panes[pi].pane, app.tabs[ti].panes[pi].exited, pane_overlay_open)
     if ev.kind == ui.engine.EV_TEXT && trackable {
-        if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
+        if ev.b > 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32) && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32) {
             if app.tabs[ti].panes[pi].typed_buf.len() < SUGGEST_MAX_CMD_LEN {
                 app.tabs[ti].panes[pi].typed_buf.push(std.text.from_scalar(ev.b.to_u32()))
             }
