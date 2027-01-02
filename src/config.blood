@@ -2,7 +2,7 @@
 /// for Selene (`namespace selene`).
 namespace selene
 
-pub const SELENE_VERSION: str = "0.1.2-beta"
+pub const SELENE_VERSION: str = "0.1.3-beta"
 pub const DEFAULT_FONT_FAMILY: str = "VictorMono Nerd Font"
 pub const FALLBACK_FONT_FAMILY: str = "JetBrainsMono Nerd Font"
 /// Linux standard typography is 96 DPI while `pkg/ui`'s FreeType backend sizes at 72 DPI (`96/72 = 4/3`).

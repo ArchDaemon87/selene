@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.1.2-beta)"
+        description: "Release tag to build (e.g. v0.1.3-beta)"
         required: true
-        default: "v0.1.2-beta"
+        default: "v0.1.3-beta"
 
 permissions:
   contents: write
@@ -85,14 +85,16 @@ jobs:
             local PKGNAME="$2"
             local CONFLICT_PKG="$3"
             local BIN_SRC="$4"
-            local DESC="$5"
-            local EXTRA_INSTALL_NOTE="$6"
+            local ICON_SRC="$5"
+            local DESC="$6"
+            local EXTRA_INSTALL_NOTE="$7"
 
             local WORK="/tmp/arch-pkg-${EDITION}"
             rm -rf "${WORK}"
             mkdir -p "${WORK}/src-stage"
             cp -a "${BIN_SRC}" "${WORK}/src-stage/selene"
-            cp -a share LICENSE "${WORK}/src-stage/"
+            cp -a "${ICON_SRC}" "${WORK}/src-stage/selene.png"
+            cp -a share/selene.desktop LICENSE "${WORK}/src-stage/"
             cp -a /usr/local/lib/libwgpu_native.so "${WORK}/src-stage/"
 
             cat > "${WORK}/selene.install" <<EOF
@@ -160,8 +162,8 @@ jobs:
             install -Dm755 "\$stage/libwgpu_native.so" "\$pkgdir/usr/lib/selene/libwgpu_native.so"
             patchelf --set-rpath '\$ORIGIN/../lib/selene' "\$pkgdir/usr/bin/selene"
 
-            install -Dm644 "\$stage/share/selene.desktop" "\$pkgdir/usr/share/applications/selene.desktop"
-            install -Dm644 "\$stage/share/selene.svg" "\$pkgdir/usr/share/icons/hicolor/scalable/apps/selene.svg"
+            install -Dm644 "\$stage/selene.desktop" "\$pkgdir/usr/share/applications/selene.desktop"
+            install -Dm644 "\$stage/selene.png" "\$pkgdir/usr/share/icons/hicolor/512x512/apps/selene.png"
             install -Dm644 "\$stage/LICENSE" "\$pkgdir/usr/share/licenses/${PKGNAME}/LICENSE"
           }
           EOF
@@ -191,6 +193,7 @@ jobs:
             "selene" \
             "selene-arch" \
             "build/selene" \
+            "share/selene.png" \
             "GPU-accelerated Wayland/Vulkan terminal emulator for Omarchy (written in Blood)" \
             "Themes & fonts track Omarchy live; use selene-arch on vanilla Arch for built-in themes/fonts"
 
@@ -199,6 +202,7 @@ jobs:
             "selene-arch" \
             "selene" \
             "build/selene-arch" \
+            "share/selene-arch.png" \
             "GPU-accelerated Wayland/Vulkan terminal emulator for Arch Linux with built-in themes & fonts (written in Blood)" \
             "Includes 8 built-in color palettes and 6 Nerd Font choices inside Ctrl+Shift+P"
 

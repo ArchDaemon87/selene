@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/license-MIT-4ade80?style=flat-square" alt="MIT License" />
 </p>
 
-> **Beta (`v0.1.2-beta`):** Selene is an early beta built on the experimental Blood `0.0.30` toolchain and `wgpu-native` v29. Expect rough edges and breaking changes as both Selene and Blood evolve.
+> **Beta (`v0.1.3-beta`):** Selene is an early beta built on the experimental Blood `0.0.30` toolchain and `wgpu-native` v29. Expect rough edges and breaking changes as both Selene and Blood evolve.
 
 Every feature — native prompt styles (`selene prompt`), keystroke-tracked autosuggestions, GPU status bar, fuzzy history picker, split panes, and live Hyprland transparency — is built natively in pure Blood. Everything can be toggled live in-place via the **Command Palette (`Ctrl+Shift+P`, `Space` toggles settings)**, including one-click **Vanilla Mode** and **Save Current Settings as Default**.
 
@@ -42,19 +42,19 @@ Pre-built Arch Linux Pacman packages (`.pkg.tar.zst`) for **both** editions are 
 
 **Omarchy Edition** (tracks Omarchy's live theme & font switcher):
 ```sh
-curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.2-beta/selene-0.1.2beta-1-x86_64.pkg.tar.zst
-sudo pacman -U ./selene-0.1.2beta-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.3-beta/selene-0.1.3beta-1-x86_64.pkg.tar.zst
+sudo pacman -U ./selene-0.1.3beta-1-x86_64.pkg.tar.zst
 ```
 
 **Vanilla Arch Edition** (includes 8 built-in color themes & 6 Nerd Fonts):
 ```sh
-curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.2-beta/selene-arch-0.1.2beta-1-x86_64.pkg.tar.zst
-sudo pacman -U ./selene-arch-0.1.2beta-1-x86_64.pkg.tar.zst
+curl -fLO https://github.com/ArchDaemon87/selene/releases/download/v0.1.3-beta/selene-arch-0.1.3beta-1-x86_64.pkg.tar.zst
+sudo pacman -U ./selene-arch-0.1.3beta-1-x86_64.pkg.tar.zst
 ```
 
 Installing the package automatically sets up:
 - **Native binary & bundled WebGPU runtime:** `/usr/bin/selene` linked privately to `/usr/lib/selene/libwgpu_native.so` (zero `LD_LIBRARY_PATH` leakage into child shells)
-- **Omarchy desktop integration:** App launcher entry (`/usr/share/applications/selene.desktop` with `X-Omarchy-Dock-Click=new`), SVG icon (`/usr/share/icons/hicolor/scalable/apps/selene.svg`), and MIT license
+- **Desktop integration:** App launcher entry (`/usr/share/applications/selene.desktop` with `X-Omarchy-Dock-Click=new`), edition-specific 512×512 PNG icon (`/usr/share/icons/hicolor/512x512/apps/selene.png` — Omarchy or Arch themed), and MIT license
 - **Core Wayland/Vulkan dependencies:** `wayland`, `libxkbcommon`, `libxcb`, `harfbuzz`, `fontconfig`, `freetype2`, `vulkan-icd-loader`, and `hicolor-icon-theme`
 
 *(If you previously installed Selene manually into `~/.local/bin/selene` or `~/.local/share/applications/selene.desktop`, remove those local copies so the system package is not shadowed.)*
